@@ -1,10 +1,17 @@
 const https = require('https')
 
 async function getRealReleases() {
+    const headers = { 'User-Agent': 'Flauncher-Integration-Test' }
+    if (process.env.GITHUB_TOKEN) {
+        headers.Authorization = `Bearer ${process.env.GITHUB_TOKEN}`
+    }
     return new Promise((resolve, reject) => {
         https.get('https://api.github.com/repos/Envel-Experimental/Flauncher/releases?per_page=100', {
-            headers: { 'User-Agent': 'Flauncher-Integration-Test' }
+            headers
         }, (res) => {
+            if (res.statusCode === 403 || res.statusCode === 429) {
+                return resolve(null)
+            }
             if (res.statusCode !== 200) return reject(new Error(`GitHub Error: ${res.statusCode}`));
             let data = '';
             res.on('data', chunk => data += chunk);
@@ -17,6 +24,7 @@ describe('AutoUpdate REAL-WORLD Audit', () => {
 
     it('should report the ACTUAL state of GitHub releases', async () => {
         const releases = await getRealReleases()
+        if (!releases) return
 
         console.log('\n==================================================')
         console.log('       LIVE GITHUB RELEASE AUDIT (NON-FAKE)       ')

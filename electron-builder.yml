@@ -62,7 +62,7 @@ mac:
         - 'universal'
   artifactName: '${productName}-setup-${version}-${arch}.${ext}'
   category: 'public.app-category.games'
-  x64ArchFiles: "**/{sodium-native/prebuilds/**,udx-native/prebuilds/**,@sentry-internal/node-cpu-profiler/lib/*-darwin-*-*.node,@oxc-parser/**}"
+  x64ArchFiles: "**/{sodium-native/prebuilds/**,udx-native/prebuilds/**,bare-*/prebuilds/**,@sentry-internal/node-cpu-profiler/lib/*-darwin-*-*.node,@oxc-parser/**}"
 
 # Linux Configuration
 linux: 
