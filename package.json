@@ -49,8 +49,8 @@
     "udx-native": "^1.22.2"
   },
   "devDependencies": {
-    "@babel/preset-env": "^8.0.7",
-    "@babel/preset-react": "^8.0.1",
+    "@babel/preset-env": "^7.29.17",
+    "@babel/preset-react": "^7.29.17",
     "@emnapi/core": "^1.11.3",
     "@emnapi/runtime": "^1.11.3",
     "@eslint/js": "^10.0.1",
