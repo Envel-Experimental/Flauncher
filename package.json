@@ -71,7 +71,7 @@
     "jest-environment-jsdom": "^30.5.2",
     "msw": "^3.0.7",
     "patch-package": "^8.0.1",
-    "playwright": "^1.58.2",
+    "playwright": "^1.65.2",
     "stream-http": "^3.2.0"
   },
   "overrides": {
