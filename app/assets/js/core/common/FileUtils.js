@@ -15,6 +15,7 @@ async function runCommand(cmd, args, options = {}) {
     return new Promise((resolve, reject) => {
         const { input, ...spawnOptions } = options;
         const process = spawn(cmd, args, {
+            stdio: input ? ['pipe', 'pipe', 'pipe'] : ['ignore', 'pipe', 'pipe'],
             ...spawnOptions,
             shell: false
         });

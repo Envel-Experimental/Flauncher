@@ -186,6 +186,33 @@ describe('FileUtils', () => {
             await FileUtils.extractZip('archive.zip', 'dest', onEntry)
             expect(onEntry).toHaveBeenCalled()
         })
+
+        it('should ignore stdin when running unzip on darwin to prevent hangs', async () => {
+            Object.defineProperty(process, 'platform', { value: 'darwin' })
+            await FileUtils.extractZip('archive.zip', 'dest')
+            expect(child_process.spawn).toHaveBeenCalledWith(
+                'unzip',
+                ['-o', 'archive.zip', '-d', 'dest'],
+                expect.objectContaining({
+                    stdio: ['ignore', 'pipe', 'pipe'],
+                    shell: false
+                })
+            )
+        })
+
+        it('should continue using tar with ignored stdin on windows', async () => {
+            Object.defineProperty(process, 'platform', { value: 'win32' })
+            await FileUtils.extractZip('archive.zip', 'dest')
+            expect(child_process.spawn).toHaveBeenCalledWith(
+                'tar',
+                ['-xf', expect.stringMatching(/^temp_extract_.*\.zip$/)],
+                expect.objectContaining({
+                    cwd: 'dest',
+                    stdio: ['ignore', 'pipe', 'pipe'],
+                    shell: false
+                })
+            )
+        })
     })
 
     describe('readFileFromZip', () => {
