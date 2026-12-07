@@ -146,6 +146,24 @@ class P2PEngine extends EventEmitter {
             await this._waitForConfig()
         }
 
+        // Kill switch: fetch remote flag and abort P2P if disabled
+        if (Config.P2P_KILL_SWITCH_URL) {
+            try {
+                const killRes = await fetch(Config.P2P_KILL_SWITCH_URL, { method: 'GET' })
+                if (killRes.ok) {
+                    const killData = await killRes.json()
+                    // Expected format: { enabled: false } or { disable: true } or { p2p: false }
+                    if (killData.enabled === false || killData.disable === true || killData.p2p === false) {
+                        console.warn('[P2PEngine] Kill switch active – P2P disabled by remote flag.')
+                        return // Do not start P2P engine
+                    }
+                }
+            } catch (e) {
+                // Network errors are ignored – proceed with normal startup
+                console.error('[P2PEngine] Error checking kill switch:', e)
+            }
+        }
+
         if (!ConfigManager.getSettings().deliveryOptimization?.globalOptimization) {
             this.stop()
             return
