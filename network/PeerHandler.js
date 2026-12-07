@@ -65,7 +65,14 @@ class PeerHandler {
             }
             this.chunks.push(data)
             this.chunksLen += data.length
-            this.processChunks()
+            // Defer chunk processing to avoid blocking the event loop when many peers send data
+            if (!this._processingScheduled) {
+                this._processingScheduled = true
+                setImmediate(() => {
+                    this._processingScheduled = false
+                    this.processChunks()
+                })
+            }
         })
 
         const handleClose = () => {
