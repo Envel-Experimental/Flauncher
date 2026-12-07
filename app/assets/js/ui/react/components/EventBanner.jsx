@@ -63,23 +63,24 @@ const EventBanner = () => {
 
           const freshData = await response.json();
 
-        // Cache the raw fresh data
-        localStorage.setItem('helios_event_config', JSON.stringify(freshData));
+          // Cache the raw fresh data
+          localStorage.setItem('helios_event_config', JSON.stringify(freshData));
 
-        const resolved = resolveEventData(freshData);
+          const resolved = resolveEventData(freshData);
 
-        // If data is different from current, trigger fade transition
-        setIsFading(true);
+          // If data is different from current, trigger fade transition
+          setIsFading(true);
 
-        // Wait for fade out, then swap data and fade back in
-        setTimeout(() => {
-          setEventData(resolved);
-          setIsFading(false);
-        }, 500); // 500ms matches the CSS transition
+          // Wait for fade out, then swap data and fade back in
+          setTimeout(() => {
+            setEventData(resolved);
+            setIsFading(false);
+          }, 500); // 500ms matches the CSS transition
 
-        return; // feed succeeded, no need to try fallback hosts
-      } catch (err) {
-        // Silently try the next feed host
+          return; // feed succeeded, no need to try fallback hosts
+        } catch (err) {
+          // Silently try the next feed host
+        }
       }
     };
 
