@@ -40,6 +40,9 @@ class MockSocket extends EventEmitter {
     setTimeout() {}
 }
 
+// Flush the deferred chunk processing (scheduled via setImmediate in PeerHandler)
+const flushProcessing = () => new Promise(resolve => setImmediate(resolve))
+
 describe('PeerHandler', () => {
     let socket
     let engine
@@ -60,7 +63,7 @@ describe('PeerHandler', () => {
         if (handler.metricsInterval) clearInterval(handler.metricsInterval)
     })
 
-    test('should handle MSG_PING and respond with MSG_PONG', () => {
+    test('should handle MSG_PING and respond with MSG_PONG', async () => {
         const spyWrite = jest.spyOn(socket, 'write')
         
         const header = b4a.alloc(9)
@@ -69,13 +72,14 @@ describe('PeerHandler', () => {
         header.writeUInt32BE(0, 5)
 
         socket.emit('data', header)
+        await flushProcessing()
         
         const pongCall = spyWrite.mock.calls.find(call => call[0][0] === MSG_PONG)
         expect(pongCall).toBeDefined()
         expect(pongCall[0].readUInt32BE(1)).toBe(789)
     })
 
-    test('should handle MSG_HELLO', () => {
+    test('should handle MSG_HELLO', async () => {
         const payload = b4a.alloc(2)
         payload.writeUInt8(30, 0)
         payload.writeUInt8(0x01, 1)
@@ -86,12 +90,13 @@ describe('PeerHandler', () => {
         header.writeUInt32BE(payload.length, 5)
 
         socket.emit('data', b4a.concat([header, payload]))
+        await flushProcessing()
         
         expect(handler.remoteWeight).toBe(30)
         expect(handler.batchSupport).toBe(true)
     })
 
-    test('should handle fragmented header and body', () => {
+    test('should handle fragmented header and body', async () => {
         const header = b4a.alloc(9)
         header[0] = MSG_PING
         header.writeUInt32BE(1, 1)
@@ -101,6 +106,7 @@ describe('PeerHandler', () => {
         for (let i = 0; i < header.length; i++) {
             socket.emit('data', header.subarray(i, i + 1))
         }
+        await flushProcessing()
         
         expect(handler.chunksLen).toBe(0)
     })
