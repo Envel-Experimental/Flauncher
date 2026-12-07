@@ -77,7 +77,10 @@ app.on('ready', async () => {
         }).catch(err => {
             console.error('[Main] MirrorManager failed to initialize:', err)
         })
-        P2PEngine.start()
+        // Defer P2P engine start to avoid blocking UI during heavy init
+        process.nextTick(() => {
+            P2PEngine.start()
+        })
         console.log('[Main] Network services initialized.')
 
         // 6. Content Security Policy & Redirects
