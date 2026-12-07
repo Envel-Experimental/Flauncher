@@ -188,7 +188,7 @@ export function showUpdateUI(info) {
         }
     })
     setMiddleButtonHandler(() => {
-        shell.openExternal(`https://f-launcher.ru/`)
+        shell.openExternal(`https://flnchr.ru/`)
         toggleOverlay(false)
     })
     setDismissHandler(() => {

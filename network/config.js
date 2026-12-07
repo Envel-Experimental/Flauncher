@@ -30,13 +30,24 @@ module.exports = {
         },
         {
             "name": "Fox 1 Mirror",
+            "assets": "https://flnchr.ru/fox/new/mirror/assets/objects",
+            "libraries": "https://flnchr.ru/fox/new/mirror/libraries",
+            "client": "https://flnchr.ru/fox/new/mirror/client",
+            "version_manifest": "https://flnchr.ru/fox/new/mirror/metadata/version_manifest_v2.json",
+            "piston_meta": "https://flnchr.ru/fox/new/mirror/metadata",
+            "launcher_meta": "https://flnchr.ru/fox/new/mirror/metadata",
+            "java_manifest": "https://flnchr.ru/fox/new/java/manifest.json",
+            "distribution": "https://flnchr.ru/fox/new/distribution.json"
+        },
+        {
+            "name": "Fox 2 Mirror",
             "assets": "https://f-launcher.ru/fox/new/mirror/assets/objects",
             "libraries": "https://f-launcher.ru/fox/new/mirror/libraries",
             "client": "https://f-launcher.ru/fox/new/mirror/client",
             "version_manifest": "https://f-launcher.ru/fox/new/mirror/metadata/version_manifest_v2.json",
             "piston_meta": "https://f-launcher.ru/fox/new/mirror/metadata",
             "launcher_meta": "https://f-launcher.ru/fox/new/mirror/metadata",
-            "java_manifest": "https://f-launcher.ru/fox/new/mirror/java/manifest.json",
+            "java_manifest": "https://f-launcher.ru/fox/new/java/manifest.json",
             "distribution": "https://f-launcher.ru/fox/new/distribution.json"
         },
         {

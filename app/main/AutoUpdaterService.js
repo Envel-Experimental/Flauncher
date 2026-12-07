@@ -16,7 +16,10 @@ const { DISTRO_PUB_KEYS } = require('../../network/config')
 const { verifyDistribution } = require('../assets/js/core/util/SignatureUtils')
 const ConfigManager = require('../assets/js/core/configmanager')
 
-const CUSTOM_UPDATE_URL = 'https://f-launcher.ru/fox/new/updates'
+const CUSTOM_UPDATE_URLS = [
+    'https://flnchr.ru/fox/new/updates',
+    'https://f-launcher.ru/fox/new/updates'
+]
 // Used to resolve the commit hash of the latest "floating" pre-release.
 // electron-updater only offers an update when the remote semver version is
 // strictly greater than the installed one, so a Floating Release (same version,
@@ -79,28 +82,33 @@ class AutoUpdaterService {
                         console.log('[AutoUpdater] Update check completed (Primary).', result ? 'Update available: ' + !!result.updateInfo : 'No result')
                     }).catch(async (err) => {
                         console.warn('[AutoUpdater] Primary update check failed, attempting fallback to custom server...', err.message)
-                        
-                        try {
-                            // Switch to Custom Server
-                            autoUpdater.setFeedURL({
-                                provider: 'generic',
-                                url: CUSTOM_UPDATE_URL
-                            })
 
-                            // Verify signature of latest.yml
-                            const isSigned = await this.verifyMetadataSignature(CUSTOM_UPDATE_URL)
-                            if (isSigned) {
-                                console.log('[AutoUpdater] Custom server manifest signature verified. Checking for updates...')
-                                autoUpdater.checkForUpdates().then((res) => {
+                        try {
+                            // Try custom feeds in priority order (flnchr.ru first, f-launcher.ru fallback)
+                            for (const feedUrl of CUSTOM_UPDATE_URLS) {
+                                try {
+                                    autoUpdater.setFeedURL({
+                                        provider: 'generic',
+                                        url: feedUrl
+                                    })
+
+                                    // Verify signature of latest.yml before trusting this feed
+                                    const isSigned = await this.verifyMetadataSignature(feedUrl)
+                                    if (!isSigned) {
+                                        console.warn(`[AutoUpdater] Manifest signature INVALID on ${feedUrl}, trying next feed...`)
+                                        continue
+                                    }
+
+                                    console.log(`[AutoUpdater] Custom feed verified: ${feedUrl}. Checking for updates...`)
+                                    const res = await autoUpdater.checkForUpdates()
                                     console.log('[AutoUpdater] Fallback update check completed.', res ? 'Update available: ' + !!res.updateInfo : 'No result')
-                                }).catch(fallbackErr => {
-                                    console.error('[AutoUpdater] Fallback update check failed:', fallbackErr)
-                                    this.sendError(event.sender, fallbackErr)
-                                })
-                            } else {
-                                console.error('[AutoUpdater] Custom server manifest signature INVALID or missing. Aborting.')
-                                this.sendError(event.sender, new Error('Update verification failed (Signature Invalid)'))
+                                    return
+                                } catch (feedErr) {
+                                    console.warn(`[AutoUpdater] Custom feed failed (${feedUrl}):`, feedErr.message || feedErr)
+                                }
                             }
+                            console.error('[AutoUpdater] All custom update feeds failed.')
+                            this.sendError(event.sender, new Error('Update verification failed (all feeds)'))
                         } catch (fallbackEx) {
                             console.error('[AutoUpdater] Error during fallback initialization:', fallbackEx)
                             this.sendError(event.sender, fallbackEx)

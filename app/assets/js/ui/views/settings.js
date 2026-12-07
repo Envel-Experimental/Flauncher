@@ -2320,7 +2320,7 @@ export function populateJavaReqDesc(server) {
 
 export function populateJvmOptsLink(server) {
     settingsJvmOptsLink.innerHTML = Lang.queryJS('settings.java.availableOptions', { major: 21 })
-    settingsJvmOptsLink.href = 'https://f-launcher.ru/java.html'
+    settingsJvmOptsLink.href = 'https://flnchr.ru/java.html'
 }
 
 export function bindMinMaxRam(server) {

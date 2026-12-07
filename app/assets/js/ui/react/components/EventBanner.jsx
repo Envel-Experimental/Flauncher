@@ -5,8 +5,14 @@ const LOCAL_EVENT_FALLBACK = {
   title: 'Добро пожаловать!',
   date: 'Следите за новостями проекта',
   imageUrl: 'assets/images/backgrounds/0.jpg', // Path relative to index.html
-  link: 'https://f-launcher.ru'
+  link: 'https://flnchr.ru'
 };
+
+// News feed hosts in priority order (flnchr.ru first, f-launcher.ru fallback)
+const NEWS_FEED_URLS = [
+  'https://flnchr.ru/fox/new/launcher-news.json',
+  'https://f-launcher.ru/fox/new/launcher-news.json'
+];
 
 const EventBanner = () => {
   const [eventData, setEventData] = useState(LOCAL_EVENT_FALLBACK);
@@ -48,13 +54,14 @@ const EventBanner = () => {
       }
     }
 
-    // 2. Fetch fresh config from remote (simulated)
+    // 2. Fetch fresh config from remote
     const fetchRemoteEvent = async () => {
-      try {
-        const response = await fetch('https://f-launcher.ru/fox/new/launcher-news.json?t=' + Date.now());
-        if (!response.ok) throw new Error('News not found or error');
-        
-        const freshData = await response.json();
+      for (const feedUrl of NEWS_FEED_URLS) {
+        try {
+          const response = await fetch(feedUrl + '?t=' + Date.now());
+          if (!response.ok) throw new Error('News not found or error');
+
+          const freshData = await response.json();
 
         // Cache the raw fresh data
         localStorage.setItem('helios_event_config', JSON.stringify(freshData));
@@ -70,8 +77,9 @@ const EventBanner = () => {
           setIsFading(false);
         }, 500); // 500ms matches the CSS transition
 
+        return; // feed succeeded, no need to try fallback hosts
       } catch (err) {
-        // Silently ignore remote event fetch errors
+        // Silently try the next feed host
       }
     };
 
