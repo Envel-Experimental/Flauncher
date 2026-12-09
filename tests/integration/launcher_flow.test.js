@@ -24,6 +24,10 @@ describe('Launcher Integration Flow', () => {
 
     beforeEach(() => {
         jest.clearAllMocks()
+        // LauncherService is a singleton. The mocked process never emits
+        // 'close', so state has to be reset between tests explicitly.
+        LauncherService.activeProcess = null
+        LauncherService.launching = false
     })
 
     afterEach(() => {
@@ -115,5 +119,38 @@ describe('Launcher Integration Flow', () => {
 
         await expect(LauncherService.launch(mockEvent, 'serv', authUser))
             .rejects.toThrow('Java not found')
+
+        // The guard must be released even when the build fails.
+        expect(LauncherService.launching).toBe(false)
+    })
+
+    it('should ignore a duplicate launch instead of killing the running game', async () => {
+        const mockProcess = { kill: jest.fn(), stdout: { on: jest.fn() }, stderr: { on: jest.fn() }, on: jest.fn() }
+        LauncherService.activeProcess = mockProcess
+
+        const result = await LauncherService.launch({ sender: { send: jest.fn() } }, 'serv', {})
+
+        expect(result).toEqual({ success: false, reason: 'game-already-running' })
+        expect(mockProcess.kill).not.toHaveBeenCalled()
+        expect(ProcessBuilder).not.toHaveBeenCalled()
+    })
+
+    it('should ignore a launch request while another launch is in progress', async () => {
+        LauncherService.launching = true
+
+        const result = await LauncherService.launch({ sender: { send: jest.fn() } }, 'serv', {})
+
+        expect(result).toEqual({ success: false, reason: 'launch-in-progress' })
+        expect(ProcessBuilder).not.toHaveBeenCalled()
+    })
+
+    it('should refuse to launch when free disk space is insufficient', async () => {
+        jest.spyOn(LauncherService, 'getFreeDiskSpaceGb').mockResolvedValue(0.2)
+
+        await expect(LauncherService.launch({ sender: { send: jest.fn() } }, 'serv', {}))
+            .rejects.toThrow('INSUFFICIENT_DISK_SPACE')
+
+        expect(ProcessBuilder).not.toHaveBeenCalled()
+        expect(LauncherService.launching).toBe(false)
     })
 })
