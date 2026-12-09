@@ -823,7 +823,15 @@ async function dlAsync(login = true) {
         } catch (err) {
             clearWatchdog()
             loggerLaunchSuite.error('Error during launch', err)
-            showLaunchFailure(Lang.queryJS('landing.dlAsync.errorDuringLaunchTitle'), Lang.queryJS('landing.dlAsync.checkConsoleForDetails'))
+            const msg = (err && err.message) ? err.message : String(err)
+            if (/INSUFFICIENT_DISK_SPACE|ENOSPC|no space left on device/i.test(msg)) {
+                showLaunchFailure(
+                    Lang.queryJS('landing.dlAsync.noDiskSpaceTitle'),
+                    Lang.queryJS('landing.dlAsync.noDiskSpaceDesc')
+                )
+            } else {
+                showLaunchFailure(Lang.queryJS('landing.dlAsync.errorDuringLaunchTitle'), Lang.queryJS('landing.dlAsync.checkConsoleForDetails'))
+            }
         }
     }
 

@@ -336,11 +336,19 @@ export function showFatalStartupError() {
             setOverlayContent(
                 Lang.queryJS('uibinder.startup.fatalErrorTitle'),
                 Lang.queryJS('uibinder.startup.fatalErrorMessage'),
-                Lang.queryJS('uibinder.startup.closeButton')
+                Lang.queryJS('uibinder.startup.closeButton'),
+                Lang.queryJS('uibinder.startup.retryButton')
             )
             setOverlayHandler(() => {
                 HeliosAPI.window.close()
             })
+            // Middle button: retry the startup bootstrap (reloads the renderer
+            // so the distribution fetch starts over).
+            if (typeof setMiddleButtonHandler === 'function') {
+                setMiddleButtonHandler(() => {
+                    window.location.reload()
+                })
+            }
             toggleOverlay(true)
         })
     }, 750)
@@ -380,6 +388,15 @@ export async function onDistroRefresh(data) {
  * @param {Object} data The distro index object.
  */
 export async function syncModConfigurations(data) {
+
+    // A null data object means the distribution failed to load; guard here
+    // too because this adapter can be reached from IPC callbacks that fire
+    // before the distro is ready (previously surfaced as "Cannot read
+    // properties of null (reading 'servers')" in Sentry).
+    if (!data || !Array.isArray(data.servers)) {
+        console.warn('[UIBinder] syncModConfigurations: no distribution data, skipping')
+        return
+    }
 
     const syncedCfgs = {}
 
@@ -462,6 +479,11 @@ export async function syncModConfigurations(data) {
  * @param {Object} data The distro index object.
  */
 export async function ensureJavaSettings(data) {
+
+    if (!data || !data.javaConfig) {
+        console.warn('[UIBinder] ensureJavaSettings: no javaConfig, skipping')
+        return
+    }
 
     // Nothing too fancy for now.
     if (window.setLoadingStatus) {
@@ -813,6 +835,10 @@ ipcRenderer.on('ui:clickElement', (event, id) => {
 async function devModeToggle() {
     await DistroManager.toggleDevMode(true)
     const data = await DistroManager.getDistribution()
+    if (!data || !Array.isArray(data.servers) || data.servers.length === 0) {
+        console.warn('[UIBinder] devModeToggle: distribution unavailable, skipping')
+        return
+    }
     await ensureJavaSettings(data)
     await updateSelectedServer(data.servers[0])
     await syncModConfigurations(data)

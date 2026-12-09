@@ -203,7 +203,17 @@ class ModService {
         } else {
             buf = `shaderPack=${pack}`
         }
-        await fs.writeFile(optionsShaders, buf, { encoding: 'utf-8' })
+        try {
+            await fs.writeFile(optionsShaders, buf, { encoding: 'utf-8' })
+        } catch (err) {
+            if (err && err.code === 'ENOSPC') {
+                // Surface a clean, actionable message instead of the raw Node
+                // error block (the write previously crashed the settings screen
+                // with ENOSPC: no space left on device).
+                throw new Error('ENOSPC: no space left on device (shader settings)')
+            }
+            throw err
+        }
         return true
     }
 

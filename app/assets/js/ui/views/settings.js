@@ -1879,7 +1879,24 @@ export async function saveShaderpackSettings() {
             }
         }
     }
-    await DropinModUtil.setEnabledShaderpack(CACHE_SETTINGS_INSTANCE_DIR, sel)
+    try {
+        await DropinModUtil.setEnabledShaderpack(CACHE_SETTINGS_INSTANCE_DIR, sel)
+    } catch (err) {
+        const msg = (err && err.message) ? err.message : String(err)
+        console.error('[Settings] Failed to save shaderpack selection:', err)
+        if (/ENOSPC|no space left on device/i.test(msg)) {
+            setOverlayContent(
+                'Недостаточно места на диске',
+                'Не удалось сохранить настройки шейдеров: на диске закончилось свободное место. Освободи место и попробуй снова.',
+                'Понятно'
+            )
+            setOverlayHandler(() => toggleOverlay(false))
+            toggleOverlay(true)
+        }
+        // Otherwise stay silent: a failed shaderpack write is not worth
+        // crashing the settings screen (it used to surface as an unhandled
+        // promise rejection in Sentry).
+    }
 }
 
 export function bindShaderpackButton() {

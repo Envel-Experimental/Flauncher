@@ -337,22 +337,39 @@ class GameCrashHandler {
         let sentryType = 'error'
 
         if (this.logBuffer && this.logBuffer.length > 0) {
-            const fullLog = this.logBuffer.join('\n')
+            // Mod loaders routinely print non-fatal lines like
+            //   [main/WARN]: Error loading class: io/vram/frex/... (java.lang.ClassNotFoundException)
+            // for optional integrations. Matching those used to brand EVERY crash as
+            // "Game Crash: java.lang.ClassNotFoundException", hiding the real cause and
+            // polluting Sentry groups. Drop such lines before looking for the culprit.
+            const fullLog = this.logBuffer
+                .join('\n')
+                .split('\n')
+                .filter(line => {
+                    if (/Error loading class:/i.test(line)) return false
+                    if (/\/WARN\]/.test(line) && /ClassNotFoundException/.test(line)) return false
+                    return true
+                })
+                .join('\n')
 
-            // Common Java Exception Patterns
-            const exceptionMatch = fullLog.match(/Exception in thread "[^"]+" ([\w\.]+)/) ||
-                fullLog.match(/(java\.lang\.[\w]+Exception)/) ||
-                fullLog.match(/(java\.lang\.[\w]+Error)/) ||
-                fullLog.match(/([a-zA-Z0-9_\.]*Exception)/)
+            const oom = /Out of memory|OutOfMemoryError|Native memory allocation \(malloc\) failed/i.test(fullLog)
+            const accessViolation = /EXCEPTION_ACCESS_VIOLATION/.test(fullLog)
+            const fatalJvm = /A fatal error has been detected by the Java Runtime Environment/.test(fullLog)
+            // Only trust exceptions that are actually fatal: thrown by a game thread
+            // or reported in the Minecraft crash report.
+            const threadCrash = fullLog.match(/Exception in thread "[^"]*(?:main|Render thread|Server thread|Client thread)[^"]*" ([\w\.$]+)/)
+            const crashReportExc = fullLog.match(/---- Minecraft Crash Report ----[\s\S]{0,6000}?\n([a-zA-Z_][\w\.$]*(?:Exception|Error))/)
 
-            if (exceptionMatch) {
-                // Found a specific Java exception (e.g. java.lang.UnsatisfiedLinkError)
-                // Use this as the error message so Sentry groups them together
-                sentryMessage = `Game Crash: ${exceptionMatch[1]}`
-            } else if (fullLog.includes('Out of memory') || fullLog.includes('Native memory allocation (malloc) failed')) {
+            if (oom) {
                 sentryMessage = 'Game Crash: Out of Memory'
-            } else if (fullLog.includes('EXCEPTION_ACCESS_VIOLATION')) {
+            } else if (accessViolation) {
                 sentryMessage = 'Game Crash: Native Access Violation'
+            } else if (fatalJvm) {
+                sentryMessage = 'Game Crash: JVM Fatal Error'
+            } else if (threadCrash) {
+                sentryMessage = `Game Crash: ${threadCrash[1]}`
+            } else if (crashReportExc) {
+                sentryMessage = `Game Crash: ${crashReportExc[1]}`
             }
 
             // Append log tail to the *details* (stack trace / context) not the title/message if possible

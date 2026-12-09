@@ -8,6 +8,11 @@ const { LoggerUtil } = require('../assets/js/core/util/LoggerUtil')
 
 const log = LoggerUtil.getLogger('LauncherService')
 
+// Minimum free space required before we let the JVM start. Below this the
+// modpack/asset writes fail with an opaque ENOSPC mid-launch, so we block
+// the launch with an actionable message instead.
+const MIN_FREE_DISK_GB = 1.0
+
 class LauncherService {
     constructor() {
         this.activeProcess = null
@@ -49,7 +54,40 @@ class LauncherService {
         }
 
         this.launching = true
-        
+
+        try {
+            return await this.launchInternal(event, serverId, authUser)
+        } finally {
+            // Always release the guard: an exception before pb.build() used to
+            // leave `launching` stuck on true, blocking every later launch.
+            this.launching = false
+        }
+    }
+
+    /**
+     * Free space (in GB) on the drive that holds the game data.
+     * Resolves to Infinity when the value cannot be determined, so a broken
+     * statfs never blocks launching.
+     */
+    async getFreeDiskSpaceGb() {
+        try {
+            const fs = require('fs/promises')
+            const target = await ConfigManager.getCommonDirectory()
+            const stats = await fs.statfs(target)
+            return (stats.bavail * stats.bsize) / (1024 ** 3)
+        } catch (err) {
+            log.warn('Unable to determine free disk space:', err && err.message)
+            return Infinity
+        }
+    }
+
+    async launchInternal(event, serverId, authUser) {
+        const freeGb = await this.getFreeDiskSpaceGb()
+        if (freeGb < MIN_FREE_DISK_GB) {
+            log.error(`Refusing to launch: only ${freeGb.toFixed(2)} GB free on disk.`)
+            throw new Error(`INSUFFICIENT_DISK_SPACE: ${freeGb.toFixed(1)} GB free`)
+        }
+
         const DistroManager = require('../assets/js/core/distromanager')
         const distro = await DistroManager.getDistribution()
         const serv = distro.getServerById(serverId)
@@ -123,9 +161,12 @@ class LauncherService {
             return { success: true }
         } catch (err) {
             log.error('Launch failed:', err)
+            // Surface a disk-full failure during download/verify under the same
+            // marker the UI understands instead of a raw ENOSPC stack.
+            if (err && (err.code === 'ENOSPC' || /ENOSPC|no space left on device/i.test(err.message || ''))) {
+                throw new Error('INSUFFICIENT_DISK_SPACE: write failed during launch')
+            }
             throw err
-        } finally {
-            this.launching = false
         }
     }
 }
