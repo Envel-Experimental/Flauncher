@@ -170,23 +170,32 @@ const BottomBar = () => {
   const handleLaunch = async () => {
     if (isPlaying || isCooldown || launchStatus) return;
 
-    // Cooldown protection: block rapid re-clicks, always resets after 3s
-    // (safety net if launch fails before onReactLaunchComplete fires)
+    // Launch-in-progress guard. Stays true until onReactLaunchComplete /
+    // onExit / watchdog fires. A fixed timeout is NOT used because a launch
+    // (verify + download + JVM boot) can take >30s on slow machines; an
+    // expired timer let users re-click, killing a booting game and showing
+    // a bogus "exit code null" crash overlay.
     setIsCooldown(true)
-    setTimeout(() => setIsCooldown(false), 3000)
 
-    // FORCE SET AND SAVE BEFORE LAUNCHING
-    if (window.ConfigManager && selectedVersion) {
-      console.log(`[BottomBar] Forcing ConfigManager.selectedServer to: ${selectedVersion}`);
-      window.ConfigManager.setSelectedServer(selectedVersion);
-      await window.ConfigManager.save().catch(err => console.error('[BottomBar] ConfigManager save failed:', err));
-    }
+    try {
+      // FORCE SET AND SAVE BEFORE LAUNCHING
+      if (window.ConfigManager && selectedVersion) {
+        console.log(`[BottomBar] Forcing ConfigManager.selectedServer to: ${selectedVersion}`);
+        window.ConfigManager.setSelectedServer(selectedVersion);
+        await window.ConfigManager.save().catch(err => console.error('[BottomBar] ConfigManager save failed:', err));
+      }
 
-    const launchBtn = document.getElementById('launch_button');
-    if (launchBtn && !launchBtn.disabled) {
-      launchBtn.click();
-    } else {
-      console.error("Vanilla launch button not found or disabled! Logic missing.");
+      const launchBtn = document.getElementById('launch_button');
+      if (launchBtn && !launchBtn.disabled) {
+        launchBtn.click();
+      } else {
+        console.error("Vanilla launch button not found or disabled! Logic missing.");
+        setIsCooldown(false)
+      }
+    } catch (err) {
+      // Never leave the button permanently locked if pre-launch setup throws
+      console.error('[BottomBar] Launch setup failed:', err)
+      setIsCooldown(false)
     }
   };
 

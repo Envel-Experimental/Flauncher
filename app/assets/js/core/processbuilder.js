@@ -201,7 +201,7 @@ class ProcessBuilder {
             // Cleanup Natives
             this._cleanupTempNatives(tempNativePath)
             // Handle Crash UI
-            await crashHandler.handleExit(code)
+            await crashHandler.handleExit(code, signal)
         })
 
         child.on('error', (err) => {

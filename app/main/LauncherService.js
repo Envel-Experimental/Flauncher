@@ -11,6 +11,7 @@ const log = LoggerUtil.getLogger('LauncherService')
 class LauncherService {
     constructor() {
         this.activeProcess = null
+        this.launching = false
     }
 
     init() {
@@ -19,6 +20,7 @@ class LauncherService {
         })
         ipcMain.on('launcher:terminate', () => {
             if (this.activeProcess) {
+                this.activeProcess._intentionalKill = true
                 this.activeProcess.kill()
                 this.activeProcess = null
             }
@@ -28,15 +30,25 @@ class LauncherService {
     async launch(event, serverId, authUser) {
         log.info(`Preparing launch for server: ${serverId}`)
 
-        if (this.activeProcess) {
-            log.warn('A game process is already active. Terminating previous instance before new launch.')
-            try {
-                this.activeProcess.kill()
-            } catch (e) {
-                log.error('Failed to kill previous activeProcess:', e)
-            }
-            this.activeProcess = null
+        // Ignore duplicate launch requests fired while a launch is still in
+        // progress (double click, impatient user on a slow machine). Killing
+        // the booting instance here used to surface a bogus "code null" crash.
+        if (this.launching) {
+            log.warn('Launch already in progress. Ignoring duplicate launch request.')
+            return { success: false, reason: 'launch-in-progress' }
         }
+
+        if (this.activeProcess) {
+            // A game instance is already running/booting. Never kill it here:
+            // the Play button is re-clickable while the JVM is still loading
+            // mods, and killing it produced an abrupt shutdown plus a bogus
+            // "exit code null" crash overlay. Restarting the game is done via
+            // the explicit terminate action (launcher:terminate).
+            log.warn('A game process is already active. Ignoring duplicate launch request.')
+            return { success: false, reason: 'game-already-running' }
+        }
+
+        this.launching = true
         
         const DistroManager = require('../assets/js/core/distromanager')
         const distro = await DistroManager.getDistribution()
@@ -112,6 +124,8 @@ class LauncherService {
         } catch (err) {
             log.error('Launch failed:', err)
             throw err
+        } finally {
+            this.launching = false
         }
     }
 }

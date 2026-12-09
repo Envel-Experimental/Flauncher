@@ -50,8 +50,21 @@ class GameCrashHandler {
      * 
      * @param {number} code The exit code of the process.
      */
-    async handleExit(code) {
-        logger.info('Exited with code', code)
+    async handleExit(code, signal = null) {
+        logger.info('Exited with code', code, 'signal', signal)
+
+        // A null exit code means the process never exited normally: either it
+        // failed to spawn at all (antivirus blocking java.exe, missing file —
+        // see the child 'error' event) or it was terminated externally.
+        if (code === null) {
+            const spawnError = this._findSpawnError()
+            if (spawnError) {
+                await this.showSpawnErrorOverlay(spawnError)
+            } else {
+                logger.info('Process terminated externally (code null, no spawn error), skipping overlay.')
+            }
+            return
+        }
 
         // Codes 0 (Success), 130 (SIGINT), 137 (SIGKILL), 143 (SIGTERM), 255 (User Force Quit sometimes) are not crashes.
         const isCrash = code !== 0 && code !== 130 && code !== 137 && code !== 143 && code !== 255
@@ -163,6 +176,86 @@ class GameCrashHandler {
         }
 
         return crashAnalysis
+    }
+
+    /**
+     * Extract the spawn failure reason recorded by the child 'error' handler.
+     *
+     * @returns {string|null} Human-readable error message or null if the game spawned fine.
+     * @private
+     */
+    _findSpawnError() {
+        if (!this.logBuffer || this.logBuffer.length === 0) return null
+        const line = this.logBuffer.find(l => l.startsWith('[Process Error]:'))
+        if (!line) return null
+        return line.replace('[Process Error]:', '').replace('Failed to start Java process:', '').trim()
+    }
+
+    /**
+     * Display an overlay when the game process could not be started at all.
+     *
+     * @param {string} errorMessage Description of the spawn failure.
+     */
+    async showSpawnErrorOverlay(errorMessage) {
+        logger.info('Showing spawn error overlay:', errorMessage)
+
+        const sentryMessage = `Game Launch Failed: ${errorMessage}`
+        if (process.type === 'renderer') {
+            HeliosAPI.ipc.send('renderer-error', sentryMessage)
+        } else if (SentryService) {
+            SentryService.captureMessage(sentryMessage, 'error')
+        }
+
+        let supportUrl = ConfigManager.getSupportUrl()
+        if (supportUrl) {
+            await this._callUI('setOverlayContent',
+                Lang.queryJS('processbuilder.exit.spawnError.title'),
+                Lang.queryJS('processbuilder.exit.spawnError.body', { error: errorMessage }),
+                'Поддержка', // Button 1
+                Lang.queryJS('processbuilder.exit.spawnError.close') // Button 2
+            )
+
+            if (process.type === 'renderer') {
+                window.setOverlayHandler(() => {
+                    shell.openExternal(supportUrl)
+                    window.toggleOverlay(false)
+                })
+                window.setMiddleButtonHandler(() => window.toggleOverlay(false))
+                window.setDismissHandler(null)
+            } else {
+                const { ipcMain } = require('electron')
+                ipcMain.removeAllListeners('ui:close-overlay')
+                ipcMain.once('ui:crash-support-action', () => {
+                    shell.openExternal(supportUrl)
+                    this._callUI('toggleOverlay', false)
+                })
+                ipcMain.once('ui:close-overlay', () => this._callUI('toggleOverlay', false))
+                await this._callUI('setOverlayHandler', 'ui:crash-support-action')
+                await this._callUI('setMiddleButtonHandler', 'ui:close-overlay')
+                await this._callUI('setDismissHandler', null)
+            }
+            await this._callUI('toggleOverlay', true)
+        } else {
+            await this._callUI('setOverlayContent',
+                Lang.queryJS('processbuilder.exit.spawnError.title'),
+                Lang.queryJS('processbuilder.exit.spawnError.body', { error: errorMessage }),
+                Lang.queryJS('processbuilder.exit.spawnError.close') // Button 1
+            )
+
+            if (process.type === 'renderer') {
+                window.setOverlayHandler(() => window.toggleOverlay(false))
+                window.setMiddleButtonHandler(() => window.toggleOverlay(false))
+                window.setDismissHandler(null)
+            } else {
+                const { ipcMain } = require('electron')
+                ipcMain.removeAllListeners('ui:close-overlay')
+                ipcMain.once('ui:close-overlay', () => this._callUI('toggleOverlay', false))
+                await this._callUI('setOverlayHandler', 'ui:close-overlay')
+                await this._callUI('setMiddleButtonHandler', 'ui:close-overlay')
+                await this._callUI('setDismissHandler', null)
+            }
+            await this._callUI('toggleOverlay', true)
+        }
     }
 
     /**
