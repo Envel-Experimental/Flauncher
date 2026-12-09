@@ -192,6 +192,47 @@ class GameCrashHandler {
     }
 
     /**
+     * Send a crash report to Sentry and return its event id.
+     * Rendering the id on the overlay lets support locate the exact event;
+     * every step is best-effort and must never break crash handling.
+     *
+     * @param {string} message Report message.
+     * @returns {Promise<string|null>} Sentry event id, or null when unavailable.
+     * @private
+     */
+    async _reportToSentry(message) {
+        try {
+            if (process.type === 'renderer') {
+                const invoke = window.HeliosAPI && window.HeliosAPI.ipc && window.HeliosAPI.ipc.invoke
+                if (typeof invoke !== 'function') return null
+                const id = await invoke.call(window.HeliosAPI.ipc, 'sentry:capture', message)
+                return typeof id === 'string' && id.length > 0 ? id : null
+            }
+            if (SentryService) {
+                const id = SentryService.captureException(message)
+                return typeof id === 'string' && id.length > 0 ? id : null
+            }
+        } catch (e) {
+            logger.warn('Failed to report crash to Sentry:', e)
+        }
+        return null
+    }
+
+    /**
+     * Append the Sentry event id to an overlay description.
+     * Uses the same inline style the overlay sanitizer whitelists.
+     *
+     * @param {string} description Overlay description.
+     * @param {string|null} eventId Sentry event id.
+     * @returns {string} Description, with the id appended when present.
+     * @private
+     */
+    _appendEventId(description, eventId) {
+        if (!eventId || typeof eventId !== 'string' || typeof description !== 'string') return description
+        return `${description}<br><br><span style="color: #aaa; font-size: 12px;">Код ошибки: ${eventId}</span>`
+    }
+
+    /**
      * Display an overlay when the game process could not be started at all.
      *
      * @param {string} errorMessage Description of the spawn failure.
@@ -200,17 +241,17 @@ class GameCrashHandler {
         logger.info('Showing spawn error overlay:', errorMessage)
 
         const sentryMessage = `Game Launch Failed: ${errorMessage}`
-        if (process.type === 'renderer') {
-            HeliosAPI.ipc.send('renderer-error', sentryMessage)
-        } else if (SentryService) {
-            SentryService.captureMessage(sentryMessage, 'error')
-        }
+        const eventId = await this._reportToSentry(sentryMessage)
+        const body = this._appendEventId(
+            Lang.queryJS('processbuilder.exit.spawnError.body', { error: errorMessage }),
+            eventId
+        )
 
         let supportUrl = ConfigManager.getSupportUrl()
         if (supportUrl) {
             await this._callUI('setOverlayContent',
                 Lang.queryJS('processbuilder.exit.spawnError.title'),
-                Lang.queryJS('processbuilder.exit.spawnError.body', { error: errorMessage }),
+                body,
                 'Поддержка', // Button 1
                 Lang.queryJS('processbuilder.exit.spawnError.close') // Button 2
             )
@@ -238,7 +279,7 @@ class GameCrashHandler {
         } else {
             await this._callUI('setOverlayContent',
                 Lang.queryJS('processbuilder.exit.spawnError.title'),
-                Lang.queryJS('processbuilder.exit.spawnError.body', { error: errorMessage }),
+                body,
                 Lang.queryJS('processbuilder.exit.spawnError.close') // Button 1
             )
 
@@ -334,7 +375,6 @@ class GameCrashHandler {
     async showGenericCrashOverlay(code) {
         // IMPROVED CRASH REPORTING: Extract "Smart" Signature for Sentry Grouping
         let sentryMessage = `Process exited with code: ${code}`
-        let sentryType = 'error'
 
         if (this.logBuffer && this.logBuffer.length > 0) {
             // Mod loaders routinely print non-fatal lines like
@@ -380,12 +420,9 @@ class GameCrashHandler {
         }
 
         // Ignore Sentry reports for Game OOM (it's user's machine exhaustion, not our bug)
+        let eventId = null
         if (!sentryMessage.includes('Game Crash: Out of Memory')) {
-            if (process.type === 'renderer') {
-                HeliosAPI.ipc.send('renderer-error', sentryMessage)
-            } else if (SentryService) {
-                SentryService.captureMessage(sentryMessage, sentryType)
-            }
+            eventId = await this._reportToSentry(sentryMessage)
         }
 
         // Check for Support URL again (in case preloader failed or config desync)
@@ -413,10 +450,15 @@ class GameCrashHandler {
             }
         }
 
+        const crashBody = this._appendEventId(
+            Lang.queryJS('processbuilder.exit.crash.body', { exitCode: code }),
+            eventId
+        )
+
         if (supportUrl) {
             await this._callUI('setOverlayContent',
                 Lang.queryJS('processbuilder.exit.crash.title'),
-                Lang.queryJS('processbuilder.exit.crash.body', { exitCode: code }),
+                crashBody,
                 'Поддержка', // Button 1
                 Lang.queryJS('processbuilder.exit.crash.disable'), // Button 2
                 Lang.queryJS('processbuilder.exit.crash.close') // Button 3
@@ -445,7 +487,7 @@ class GameCrashHandler {
         } else {
             await this._callUI('setOverlayContent',
                 Lang.queryJS('processbuilder.exit.crash.title'),
-                Lang.queryJS('processbuilder.exit.crash.body', { exitCode: code }),
+                crashBody,
                 Lang.queryJS('processbuilder.exit.crash.close'), // Button 1
                 Lang.queryJS('processbuilder.exit.crash.disable') // Button 2
             )

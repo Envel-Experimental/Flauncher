@@ -41,6 +41,19 @@ class IpcRegistry {
             Analytics.captureException(error)
         })
 
+        // Same as 'renderer-error', but hands the Sentry event id back to the
+        // caller so the UI can show it (support finds the event by that id).
+        ipcMain.handle('sentry:capture', (event, error) => {
+            try {
+                console.error('[Renderer ERROR]', error)
+                const id = SentryService.captureException(error)
+                Analytics.captureException(error)
+                return id || null
+            } catch (e) {
+                return null
+            }
+        })
+
         ipcMain.on('app:getAppPath', (event) => {
             event.returnValue = app.getAppPath()
         })

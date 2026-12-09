@@ -1,5 +1,33 @@
 const Sentry = require('@sentry/electron/main')
 
+// Events matching these never reach Sentry (see beforeSend). Exposed here as
+// well so callers can skip showing an event id that would not be searchable.
+const FILTERED_MESSAGE_FRAGMENTS = [
+    'is not signed by the application owner',
+    'terminated in a root certificate which is not trusted',
+    "error invoking remote method 'config:save'",
+    'fs:statfs',
+    '/proc/meminfo',
+    'sodium-native.node',
+    'ERR_CONNECTION_RESET',
+    'ENOSPC',
+    'EPERM',
+    'EBUSY',
+    'No distribution file found'
+]
+const FILTERED_ERROR_CODES = ['EPERM', 'EBUSY', 'ENOSPC']
+
+/**
+ * @param {string} message
+ * @param {string} [code]
+ * @returns {boolean} True when the event should be dropped locally.
+ */
+function isLocallyFiltered(message, code) {
+    if (code && FILTERED_ERROR_CODES.includes(code)) return true
+    if (typeof message !== 'string') return false
+    return FILTERED_MESSAGE_FRAGMENTS.some((fragment) => message.includes(fragment))
+}
+
 class SentryService {
     constructor() {
         this.initialized = false
@@ -34,24 +62,9 @@ class SentryService {
                     const error = hint.originalException
                     const message = (error && error.message) || event.message || ''
                     const code = (error && error.code) || ''
-                    
-                    if (typeof message === 'string') {
-                        if (
-                            message.includes('is not signed by the application owner') ||
-                            message.includes('fs:statfs') ||
-                            message.includes('/proc/meminfo') ||
-                            message.includes('sodium-native.node') ||
-                            message.includes('ERR_CONNECTION_RESET') ||
-                            message.includes('ENOSPC') ||
-                            message.includes('EPERM') ||
-                            message.includes('EBUSY') ||
-                            message.includes('No distribution file found') ||
-                            code === 'EPERM' ||
-                            code === 'EBUSY' ||
-                            code === 'ENOSPC'
-                        ) {
-                            return null
-                        }
+
+                    if (isLocallyFiltered(message, code)) {
+                        return null
                     }
 
                     // Sanitize huge error messages to prevent them from becoming massive titles
@@ -134,25 +147,30 @@ class SentryService {
         }
     }
 
+    /**
+     * @returns {string|null} The Sentry event id, or null when nothing was sent.
+     */
     captureMessage(message, level = 'info') {
-        Sentry.captureMessage(message, level)
+        if (isLocallyFiltered(typeof message === 'string' ? message : '')) return null
+        try {
+            return Sentry.captureMessage(message, level) || null
+        } catch (e) {
+            return null
+        }
     }
 
+    /**
+     * @returns {string|null} The Sentry event id, or null when nothing was sent.
+     */
     captureException(error) {
-        if (!error) return
+        if (!error) return null
 
-        let errorStr = typeof error === 'string' ? error : (error.message || error.toString())
-        const lowerMessage = errorStr.toLowerCase()
-        if (
-            lowerMessage.includes('is not signed by the application owner') ||
-            lowerMessage.includes('terminated in a root certificate which is not trusted') ||
-            lowerMessage.includes('error invoking remote method \'config:save\'') ||
-            lowerMessage.includes('fs:statfs')
-        ) {
-            return
-        }
+        try {
+            const errorStr = typeof error === 'string' ? error : (error.message || error.toString())
+            const code = typeof error === 'object' ? error.code : undefined
+            if (isLocallyFiltered(errorStr, code)) return null
 
-        if (typeof error === 'string') {
+            if (typeof error === 'string') {
             let messagePart = error
             let logTailPart = ''
             
@@ -173,18 +191,19 @@ class SentryService {
                     reconstructedError.name = match[1]
                 }
                 
-                Sentry.captureException(reconstructedError)
-                return
+                return Sentry.captureException(reconstructedError) || null
             } else {
                 const reconstructedError = new Error(messagePart)
                 if (logTailPart) {
                     reconstructedError.stack = error
                 }
-                Sentry.captureException(reconstructedError)
-                return
+                return Sentry.captureException(reconstructedError) || null
             }
+            }
+            return Sentry.captureException(error) || null
+        } catch (e) {
+            return null
         }
-        Sentry.captureException(error)
     }
 }
 

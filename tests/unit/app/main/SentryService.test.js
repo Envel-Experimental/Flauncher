@@ -92,9 +92,41 @@ describe('SentryService', () => {
     test('captureException should wrap plain message strings in an Error object', () => {
         const msg = 'Something went wrong'
         SentryService.captureException(msg)
-        
+
         expect(Sentry.captureException).toHaveBeenCalledWith(expect.any(Error))
         const capturedError = Sentry.captureException.mock.calls[0][0]
         expect(capturedError.message).toBe(msg)
+    })
+
+    test('captureException should return the Sentry event id', () => {
+        Sentry.captureException.mockReturnValue('a1b2c3d4e5f6a7b8c9d0e1f2a3b4c5d6')
+        const id = SentryService.captureException(new Error('boom'))
+        expect(id).toBe('a1b2c3d4e5f6a7b8c9d0e1f2a3b4c5d6')
+    })
+
+    test('captureException should return null for locally filtered errors', () => {
+        const id = SentryService.captureException('EPERM: operation not permitted, unlink /x')
+        expect(id).toBeNull()
+        expect(Sentry.captureException).not.toHaveBeenCalled()
+    })
+
+    test('captureException should never throw and return null when Sentry fails', () => {
+        Sentry.captureException.mockImplementation(() => { throw new Error('transport down') })
+        expect(() => SentryService.captureException(new Error('boom'))).not.toThrow()
+        expect(SentryService.captureException(new Error('boom'))).toBeNull()
+    })
+
+    test('captureMessage should return the event id or null', () => {
+        Sentry.captureMessage.mockReturnValue('deadbeefdeadbeefdeadbeefdeadbeef')
+        expect(SentryService.captureMessage('Game Crash: x')).toBe('deadbeefdeadbeefdeadbeefdeadbeef')
+
+        Sentry.captureMessage.mockReturnValue(undefined)
+        expect(SentryService.captureMessage('y')).toBeNull()
+    })
+
+    test('captureMessage should return null for locally filtered messages', () => {
+        const id = SentryService.captureMessage('ENOSPC: no space left on device, open /x')
+        expect(id).toBeNull()
+        expect(Sentry.captureMessage).not.toHaveBeenCalled()
     })
 })
