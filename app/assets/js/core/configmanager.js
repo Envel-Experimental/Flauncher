@@ -662,7 +662,13 @@ exports.setSelectedServer = (id) => {
         console.warn('[ConfigManager] Cannot set selectedServer: config is null!')
     }
 }
-exports.setSelectedAccount = (uuid) => { if (config) config.selectedAccount = uuid }
+// Returns the newly selected account so callers can repaint the UI without a
+// second lookup (and so they cannot accidentally pass `undefined` downstream).
+exports.setSelectedAccount = (uuid) => {
+    if (!config) return null
+    config.selectedAccount = uuid
+    return config.authenticationDatabase?.[uuid] || null
+}
 exports.setClientToken = (token) => { if (config) config.clientToken = token }
 exports.setModConfigurations = (configs) => { if (config) config.modConfigurations = configs }
 exports.setLocalOptimization = (val) => { if (config) { if (!config.settings.deliveryOptimization) config.settings.deliveryOptimization = {}; config.settings.deliveryOptimization.localOptimization = val } }

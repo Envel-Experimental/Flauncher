@@ -12,6 +12,8 @@ const DistroAPI = require('@core/distromanager')
 const { MSFT_OPCODE, MSFT_REPLY_TYPE, MSFT_ERROR } = require('@core/ipcconstants')
 var { ensureJavaDirIsRoot } = require('@core/java/JavaUtils')
 
+const { applySelectedAccount, bindAccountSelector } = require('../util/accountSelection')
+
 export const settingsState = {
     invalid: new Set()
 }
@@ -1217,22 +1219,19 @@ ipcRenderer.on(MSFT_OPCODE.REPLY_LOGIN, (_, ...arguments_) => {
  * is selected, the UI of the previously selected account will be updated.
  */
 export function bindAuthAccountSelect() {
-    Array.from(document.getElementsByClassName('settingsAuthAccountSelect')).map((val) => {
-        val.onclick = (e) => {
-            if (val.hasAttribute('selected')) {
-                return
-            }
-            const selectBtns = document.getElementsByClassName('settingsAuthAccountSelect')
-            for (let i = 0; i < selectBtns.length; i++) {
-                if (selectBtns[i].hasAttribute('selected')) {
-                    selectBtns[i].removeAttribute('selected')
-                    selectBtns[i].innerHTML = Lang.queryJS('settings.authAccountSelect.selectButton') || 'Выбрать аккаунт'
-                }
-            }
-            val.setAttribute('selected', '')
-            val.innerHTML = Lang.queryJS('settings.authAccountSelect.selectedButton') || 'Выбран'
-            ConfigManager.setSelectedAccount(val.closest('.settingsAuthAccount').getAttribute('uuid'))
-        }
+    // Selecting here only wrote the UUID into ConfigManager, so the landing
+    // profile widget kept showing the previous account until the launcher was
+    // restarted. bindAccountSelector persists *and* repaints.
+    bindAccountSelector(document.getElementsByClassName('settingsAuthAccountSelect'), {
+        getUuid: (button) => button.closest('.settingsAuthAccount').getAttribute('uuid'),
+        selectedLabel: Lang.queryJS('settings.authAccountSelect.selectedButton') || 'Выбран',
+        unselectedLabel: Lang.queryJS('settings.authAccountSelect.selectButton') || 'Выбрать аккаунт',
+        onSelect: (uuid) =>
+            applySelectedAccount(uuid, {
+                configManager: ConfigManager,
+                updateSelectedAccount,
+                validateSelectedAccount
+            })
     })
 }
 

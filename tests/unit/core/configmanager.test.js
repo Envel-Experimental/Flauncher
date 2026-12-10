@@ -77,16 +77,35 @@ describe('ConfigManager', () => {
         ConfigManager.setConfig({ authenticationDatabase: {}, selectedAccount: null })
         ConfigManager.addMojangAuthAccount('u1', 't1', 'n1', 'd1')
         expect(ConfigManager.getSelectedAccount().uuid).toBe('u1')
-        
+
         ConfigManager.removeAuthAccount('u1')
         expect(ConfigManager.getSelectedAccount()).toBeNull()
         expect(mockRemoveCachedAvatar).toHaveBeenCalledWith('u1')
 
         ConfigManager.addMicrosoftAuthAccount('u2', 't2', 'n2', 100, 'ms1', 'ms2', 200)
         expect(ConfigManager.getAuthAccount('u2').type).toBe('microsoft')
-        
+
         ConfigManager.updateMicrosoftAuthAccount('u2', 't3', 'ms3', 'ms4', 300, 400)
         expect(ConfigManager.getAuthAccount('u2').accessToken).toBe('t3')
+    })
+
+    it('setSelectedAccount returns the account so the UI can repaint', () => {
+        ConfigManager.setConfig({ authenticationDatabase: {}, selectedAccount: null })
+        ConfigManager.addMojangAuthAccount('u1', 't1', 'n1', 'd1')
+        ConfigManager.addMicrosoftAuthAccount('u2', 't2', 'n2', 100, 'ms1', 'ms2', 200)
+
+        const selected = ConfigManager.setSelectedAccount('u1')
+        expect(selected.uuid).toBe('u1')
+        expect(ConfigManager.getSelectedAccount().uuid).toBe('u1')
+
+        const other = ConfigManager.setSelectedAccount('u2')
+        expect(other.uuid).toBe('u2')
+        expect(ConfigManager.getSelectedAccount().uuid).toBe('u2')
+    })
+
+    it('setSelectedAccount returns null for an unknown uuid', () => {
+        ConfigManager.setConfig({ authenticationDatabase: {}, selectedAccount: null })
+        expect(ConfigManager.setSelectedAccount('does-not-exist')).toBeNull()
     })
 
     it('should handle Java config', () => {
