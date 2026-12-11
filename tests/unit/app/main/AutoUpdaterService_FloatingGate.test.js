@@ -1,22 +1,23 @@
 // Mock electron (AutoUpdaterService requires ipcMain/app from 'electron')
+const mockExistsSync = jest.fn()
+const mockReadFileSync = jest.fn()
 jest.mock('electron', () => ({
     ipcMain: {
         on: jest.fn()
     },
     app: {
-        getVersion: jest.fn().mockReturnValue('3.1.0'),
-        getAppPath: jest.fn().mockReturnValue('/app'),
+        getVersion: jest.fn().mockReturnValue('3.2.3'),
+        getAppPath: jest.fn().mockReturnValue('/app.asar'),
         isPackaged: true
     }
 }))
 
-// Mock fs so getLocalBuildHash returns a deterministic local commit hash
+// Mock fs so getLocalBuildHash can be driven per test
 jest.mock('fs', () => ({
-    existsSync: jest.fn((p) => String(p).includes('version.json')),
-    readFileSync: jest.fn(() => JSON.stringify({ version: '3.1.0', buildHash: 'localabc123' }))
+    existsSync: (...args) => mockExistsSync(...args),
+    readFileSync: (...args) => mockReadFileSync(...args)
 }))
 
-// Mock SignatureUtils
 jest.mock('../../../../app/assets/js/core/util/SignatureUtils', () => ({
     verifyDistribution: jest.fn().mockResolvedValue(true)
 }))
@@ -44,31 +45,43 @@ jest.mock('electron-updater', () => ({
 }))
 
 const AutoUpdaterService = require('../../../../app/main/AutoUpdaterService')
-const { autoUpdater } = require('electron-updater')
+
+const LOCAL_HASH = 'localabc123'
+const REMOTE_FULL_SHA = 'fedcba9876543210fedcba9876543210fedcba98'
+
+/**
+ * Mirrors the real GitHub API shape: newest release first, `target_commitish`
+ * holds the branch name ("master") and the commit lives in the release body.
+ */
+const releasesPayload = (options = {}) => ({
+    ok: true,
+    status: 200,
+    json: () => Promise.resolve([
+        {
+            id: 3,
+            draft: false,
+            prerelease: true,
+            name: 'Prerelease build from master',
+            tag_name: 'prerelease-48681131990',
+            target_commitish: options.targetCommitish || 'master',
+            body: options.body !== undefined
+                ? options.body
+                : '**Branch**:  master\n**Commit**:  ' + (options.commit || REMOTE_FULL_SHA) + '\n\nBuilt automatically by workflow run 48681131990.'
+        },
+        {
+            id: 2,
+            draft: false,
+            prerelease: false,
+            name: 'Release build',
+            tag_name: 'release-47932887715',
+            target_commitish: 'master',
+            body: '**Branch**:  master\n**Commit**:  0123456789abcdef0123456789abcdef01234567\n'
+        }
+    ])
+})
 
 describe('AutoUpdaterService: Floating Release hash gate', () => {
     let mockSender
-
-    const releasesPayload = (overrides = {}) => ({
-        ok: true,
-        status: 200,
-        json: () => Promise.resolve([
-            {
-                draft: false,
-                prerelease: true,
-                name: 'Floating Release', // STALE: no STABLE/CANARY keyword
-                tag_name: 'beta-feature-1',
-                target_commitish: 'aaabbb111'
-            },
-            {
-                draft: false,
-                prerelease: true,
-                name: '3.1.0 STABLE',
-                tag_name: 'prerelease-200',
-                target_commitish: overrides.remoteCommit || 'newcomm654321'
-            }
-        ])
-    })
 
     beforeEach(() => {
         jest.clearAllMocks()
@@ -76,62 +89,106 @@ describe('AutoUpdaterService: Floating Release hash gate', () => {
             send: jest.fn(),
             isDestroyed: jest.fn().mockReturnValue(false)
         }
-        // Reset the singleton's cached gate state so tests are isolated.
         AutoUpdaterService._originalIsUpdateAvailable = null
         AutoUpdaterService._floatingOverride = null
         AutoUpdaterService._floatingGatePatched = false
-        // Default: remote commit differs from local (localabc123)
+
+        // Packed layout only: app.asar/app/assets/version.json exists.
+        mockExistsSync.mockImplementation((p) => /[\\/]app[\\/]assets[\\/]version\.json$/.test(String(p)))
+        mockReadFileSync.mockImplementation(() => JSON.stringify({ version: '3.2.3', buildHash: LOCAL_HASH }))
+
         mockFetch.mockResolvedValue(releasesPayload())
         mockAutoUpdater.isUpdateAvailable = jest.fn().mockResolvedValue(false)
         mockCheckForUpdates.mockResolvedValue({
-            updateInfo: { version: '3.1.0', releaseName: '3.1.0 STABLE', prerelease: true }
+            updateInfo: { version: '3.2.3', releaseName: 'Prerelease build from master', prerelease: true }
         })
     })
 
-    test('does not patch the gate when floating mode is disabled', async () => {
-        await AutoUpdaterService.handleAction({ sender: mockSender }, 'checkForUpdate', false)
-        expect(mockAutoUpdater.isUpdateAvailable).toBe(mockAutoUpdater.isUpdateAvailable)
-        expect(autoUpdater.isUpdateAvailable.mock).toBeDefined()
+    test('reads the local build hash from the packed asar layout', () => {
+        expect(AutoUpdaterService.getLocalBuildHash()).toBe(LOCAL_HASH)
+        const probes = mockExistsSync.mock.calls.map((c) => String(c[0]).replace(/\\/g, '/'))
+        expect(probes).toContain('/app.asar/app/assets/version.json')
     })
 
-    test('forces equal-version update when floating release commit differs from local', async () => {
+    test('parses the commit from the release body, not from the branch name', () => {
+        expect(AutoUpdaterService.extractReleaseCommit({
+            target_commitish: 'master',
+            body: '**Commit**:  ' + REMOTE_FULL_SHA
+        })).toBe(REMOTE_FULL_SHA.slice(0, 7))
+    })
+
+    test('ignores a branch name in target_commitish', () => {
+        expect(AutoUpdaterService.extractReleaseCommit({ target_commitish: 'master' })).toBe('')
+    })
+
+    test('forces an equal-version update when floating commit differs from the local build', async () => {
         await AutoUpdaterService.handleAction({ sender: mockSender }, 'checkForUpdate', true)
 
-        // The override must treat an equal semver version as an available update.
-        const local = mockAutoUpdater.isUpdateAvailable
-        expect(local).not.toBeUndefined()
-        const result = await local({ version: '3.1.0' })
-        expect(result).toBe(true)
+        const patched = mockAutoUpdater.isUpdateAvailable
+        expect(await patched({ version: '3.2.3' })).toBe(true)
         expect(mockCheckForUpdates).toHaveBeenCalled()
     })
 
-    test('does not force update when floating release matches local build', async () => {
-        // Remote commit equals the local build hash
-        mockFetch.mockResolvedValue(releasesPayload({ remoteCommit: 'localabc123' }))
+    test('does not force an update when the remote commit matches the local build', async () => {
+        mockFetch.mockResolvedValue(releasesPayload({ commit: LOCAL_HASH + '0000000' }))
 
         const original = mockAutoUpdater.isUpdateAvailable
         await AutoUpdaterService.handleAction({ sender: mockSender }, 'checkForUpdate', true)
 
-        // Original (unpatched) behaviour is preserved
+        expect(mockAutoUpdater.isUpdateAvailable).toBe(original)
+    })
+
+    test('does not force an update when the commit cannot be determined', async () => {
+        // Body without a commit line and a branch name in target_commitish.
+        mockFetch.mockResolvedValue(releasesPayload({ body: 'Built automatically by workflow run 1.', targetCommitish: 'master' }))
+
+        const original = mockAutoUpdater.isUpdateAvailable
+        await AutoUpdaterService.handleAction({ sender: mockSender }, 'checkForUpdate', true)
+
+        expect(mockAutoUpdater.isUpdateAvailable).toBe(original)
+        expect(await mockAutoUpdater.isUpdateAvailable({ version: '3.2.3' })).toBe(false)
+    })
+
+    test('does not patch the gate when floating mode is disabled', async () => {
+        const original = mockAutoUpdater.isUpdateAvailable
+        await AutoUpdaterService.handleAction({ sender: mockSender }, 'checkForUpdate', false)
         expect(mockAutoUpdater.isUpdateAvailable).toBe(original)
     })
 
     test('restores the original gate after floating mode is disabled', async () => {
-        // 1. Force a patch in floating mode
+        const original = mockAutoUpdater.isUpdateAvailable
+
         await AutoUpdaterService.handleAction({ sender: mockSender }, 'checkForUpdate', true)
         const patched = mockAutoUpdater.isUpdateAvailable
-        expect((await patched({ version: '3.1.0' }))).toBe(true)
+        expect(patched).not.toBe(original)
+        expect(await patched({ version: '3.2.3' })).toBe(true)
 
-        // 2. Disable floating mode -> the override must be removed from the instance
         await AutoUpdaterService.handleAction({ sender: mockSender }, 'checkForUpdate', false)
-        expect(mockAutoUpdater.isUpdateAvailable).not.toBe(patched)
+        expect(mockAutoUpdater.isUpdateAvailable).toBe(original)
     })
 
-    test('does not crash when GitHub API fetch fails', async () => {
+    test('keeps native behaviour when the GitHub API fails', async () => {
         mockFetch.mockResolvedValue({ ok: false, status: 403 })
-        mockAutoUpdater.isUpdateAvailable = jest.fn().mockResolvedValue(false)
+        const original = mockAutoUpdater.isUpdateAvailable
+
         await AutoUpdaterService.handleAction({ sender: mockSender }, 'checkForUpdate', true)
-        // Falls back to original behaviour, no forced update
+
         expect(mockCheckForUpdates).toHaveBeenCalled()
+        expect(mockAutoUpdater.isUpdateAvailable).toBe(original)
+    })
+
+    test('falls back to BUILD_HASH when version.json is missing', () => {
+        mockExistsSync.mockReturnValue(false)
+        process.env.BUILD_HASH = 'envsha999'
+        try {
+            expect(AutoUpdaterService.getLocalBuildHash()).toBe('envsha999')
+        } finally {
+            delete process.env.BUILD_HASH
+        }
+    })
+
+    test('returns "unknown" when no build metadata is available at all', () => {
+        mockExistsSync.mockReturnValue(false)
+        expect(AutoUpdaterService.getLocalBuildHash()).toBe('unknown')
     })
 })

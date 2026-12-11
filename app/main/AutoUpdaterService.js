@@ -66,19 +66,10 @@ class AutoUpdaterService {
                     await this.patchFloatingVersionGate(isFloating)
 
                     autoUpdater.checkForUpdates().then((result) => {
-                        if (result && result.updateInfo) {
-                            const title = (result.updateInfo.releaseName || result.updateInfo.version || '').toUpperCase()
-                            const isPre = !!result.updateInfo.prerelease
-
-                            // If it's a pre-release, it MUST have "STABLE" or "CANARY" in the title to be accepted as a "Floating Release"
-                            if (isPre && !title.includes('STABLE') && !title.includes('CANARY')) {
-                                console.log(`[AutoUpdater] Skipping pre-release ${result.updateInfo.version} because it lacks "STABLE" or "CANARY" in title.`)
-                                if (event.sender && !event.sender.isDestroyed()) {
-                                    event.sender.send('autoUpdateNotification', 'update-not-available')
-                                }
-                                return
-                            }
-                        }
+                        // NOTE: the previous "STABLE/CANARY in title" gate never fired:
+                        // electron-updater's UpdateInfo has no `prerelease` field, so the
+                        // branch was dead code. Release eligibility is handled by
+                        // allowPrerelease + the commit-hash gate above.
                         console.log('[AutoUpdater] Update check completed (Primary).', result ? 'Update available: ' + !!result.updateInfo : 'No result')
                     }).catch(async (err) => {
                         console.warn('[AutoUpdater] Primary update check failed, attempting fallback to custom server...', err.message)
@@ -181,6 +172,11 @@ class AutoUpdaterService {
     getLocalBuildHash() {
         const fsSync = require('fs')
         const candidates = [
+            // Packed layout: app.asar/app/assets/version.json (electron-builder keeps
+            // the project-relative path inside the archive). The older single-segment
+            // paths only exist in unpacked/dev builds, which is why Floating Release
+            // mode silently disabled itself for every installed client.
+            path.join(app.getAppPath(), 'app', 'assets', 'version.json'),
             path.join(app.getAppPath(), 'assets', 'version.json'),
             path.join(app.getAppPath(), 'version.json')
         ]
@@ -196,14 +192,34 @@ class AutoUpdaterService {
                 console.warn(`[AutoUpdater] Failed to read local build hash from ${versionPath}:`, e.message)
             }
         }
+        if (process.env.BUILD_HASH) return String(process.env.BUILD_HASH).trim()
         return 'unknown'
     }
 
     /**
-     * Resolve the commit hash of the newest qualifying Floating Release on GitHub.
-     * A Floating Release is a non-draft pre-release whose name/title contains the
-     * "STABLE" or "CANARY" keyword (same business rule used in the update filter).
-     * Returns an empty string when no qualifying release exists or the API failed.
+     * Read the commit hash of a release from its body.
+     *
+     * The workflow publishes it as "**Commit**: <sha>". GitHub's `target_commitish`
+     * carries the branch name ("master") for workflow-created releases, so trusting
+     * it produced a bogus "master" hash and broke the local/remote comparison.
+     */
+    extractReleaseCommit(release) {
+        if (!release) return ''
+        const body = typeof release.body === 'string' ? release.body : ''
+        const fromBody = /\*\*Commit\*\*:\s*([0-9a-f]{7,40})/i.exec(body)
+        if (fromBody) return fromBody[1].slice(0, 7).toLowerCase()
+
+        const target = typeof release.target_commitish === 'string' ? release.target_commitish.trim() : ''
+        if (/^[0-9a-f]{7,40}$/i.test(target)) return target.slice(0, 7).toLowerCase()
+        return ''
+    }
+
+    /**
+     * Resolve the commit hash of the release electron-updater will actually download.
+     *
+     * With allowPrerelease enabled the GitHub provider takes the newest published
+     * (non-draft) entry of the releases atom feed, so the hash has to come from that
+     * same release. Returns an empty string when it cannot be determined.
      */
     async getRemoteFloatingReleaseHash() {
         try {
@@ -218,16 +234,13 @@ class AutoUpdaterService {
             const releases = await res.json()
             if (!Array.isArray(releases)) return ''
 
-            const floating = releases.find(r =>
-                r && !r.draft && !!r.prerelease &&
-                typeof r.name === 'string' &&
-                (r.name.toUpperCase().includes('STABLE') || r.name.toUpperCase().includes('CANARY'))
-            )
-            if (!floating || typeof floating.target_commitish !== 'string') return ''
-
-            // GitHub reports the full 40-char SHA; reduce to the same short form
-            // used by the build (git rev-parse --short HEAD, up to 7 chars).
-            return floating.target_commitish.slice(0, 7).toLowerCase()
+            const newest = releases.find(r => r && !r.draft && typeof r.tag_name === 'string')
+            const commit = this.extractReleaseCommit(newest)
+            if (!commit) {
+                console.warn('[AutoUpdater] Could not determine commit of the newest release:', newest?.tag_name || 'none')
+                return ''
+            }
+            return commit
         } catch (e) {
             console.warn('[AutoUpdater] Failed to resolve floating release commit:', e.message)
             return ''

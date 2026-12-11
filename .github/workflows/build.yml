@@ -71,6 +71,16 @@ jobs:
             }
           done
 
+      - name: Stamp build metadata
+        shell: bash
+        run: |
+          # The packed app reads app/assets/version.json to learn which commit it was
+          # built from. The file used to be committed once and never regenerated, so every
+          # build reported the same commit and Floating Release updates could not tell
+          # builds apart (equal semver forced "no update").
+          node -e "const fs=require('fs');const cp=require('child_process');const version=require('./package.json').version;const sha=cp.execSync('git rev-parse --short HEAD').toString().trim();const commit=cp.execSync('git rev-parse HEAD').toString().trim();fs.writeFileSync('app/assets/version.json',JSON.stringify({version,buildHash:sha,commit,release:'FLauncher@'+version+'+'+sha},null,2)+'\n');"
+          cat app/assets/version.json
+
       - name: Lint Code
         if: runner.os == 'ubuntu-latest' && github.event.head_commit.message != '1'
         run: npm run lint -- --max-warnings 0
