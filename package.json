@@ -33,7 +33,7 @@
     "node": ">=20.x.x"
   },
   "dependencies": {
-    "@fontsource/nunito": "^5.3.0",
+    "@fontsource/nunito": "^5.3.1",
     "@sentry/electron": "^8.5.0",
     "b4a": "^1.9.0",
     "electron-updater": "^6.8.11",
