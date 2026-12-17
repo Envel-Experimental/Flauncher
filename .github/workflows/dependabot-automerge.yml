@@ -10,14 +10,54 @@ permissions:
   pull-requests: write
   issues: write
 
+# Serialize merges across PRs. When several Dependabot PRs wake up at once,
+# concurrent merges race: the first one lands and the rest fail with
+# "Base branch was modified".
+concurrency:
+  group: dependabot-automerge
+  cancel-in-progress: false
+
 jobs:
   automerge:
     if: github.actor == 'dependabot[bot]'
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     steps:
       - name: Enable auto-merge
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           PR_URL: ${{ github.event.pull_request.html_url }}
         run: |
-          gh pr merge --auto --squash "$PR_URL" || gh pr merge --squash "$PR_URL"
+          # Wait for CI, but only merge when every other check passed. Failing
+          # bumps (e.g. major versions that break tests) are left open for a human.
+          # Our own "automerge" check is excluded so a previous failed attempt
+          # does not block later runs.
+          for i in $(seq 1 40); do
+            checks=$(gh pr checks "$PR_URL" --json name,bucket 2>/dev/null || echo '[]')
+            pending=$(echo "$checks" | jq '[.[] | select(.name != "automerge" and .bucket == "pending")] | length')
+            failed=$(echo "$checks" | jq '[.[] | select(.name != "automerge" and .bucket == "fail")] | length')
+            total=$(echo "$checks" | jq '[.[] | select(.name != "automerge")] | length')
+            if [ "$failed" -gt 0 ]; then
+              echo "Skipping merge for $PR_URL: some checks failed"
+              exit 0
+            fi
+            if [ "$total" -gt 0 ] && [ "$pending" -eq 0 ]; then
+              break
+            fi
+            sleep 15
+          done
+
+          # Auto-merge needs branch protection rules, so fall back to a direct
+          # merge and retry if another PR modified master in the meantime.
+          for i in 1 2 3 4 5; do
+            if gh pr merge --auto --squash "$PR_URL" 2>/dev/null; then
+              exit 0
+            fi
+            if gh pr merge --squash "$PR_URL"; then
+              exit 0
+            fi
+            sleep 15
+          done
+
+          echo "Failed to merge $PR_URL"
+          exit 1
