@@ -192,102 +192,82 @@ jobs:
             fi
           fi
 
-      - name: List dist (Linux/macOS)
-        if: runner.os != 'Windows' && (runner.os == 'Windows' || github.event.head_commit.message != '1')
-        run: ls -la dist
-
-      - name: List dist (Windows)
-        if: runner.os == 'Windows' && (runner.os == 'Windows' || github.event.head_commit.message != '1')
-        run: Get-ChildItem dist
-        shell: pwsh
-
-      - name: Upload build artifacts
-        if: runner.os == 'Windows' || github.event.head_commit.message != '1'
-        uses: actions/upload-artifact@v4
-        with:
-          name: build-artifacts-${{ matrix.os }}
-          compression-level: 0
-          path: |
-            dist/**/*.dmg
-            dist/**/*.AppImage
-            dist/**/*.deb
-            dist/**/*.rpm
-            dist/**/*.snap
-            dist/**/*.flatpak
-            dist/**/*.tar.gz
-            dist/**/*.exe
-            dist/**/*.blockmap
-            dist/**/*.yml
-          if-no-files-found: warn
-          
-  create_release:
-    runs-on: ubuntu-latest
-    needs: build
-    steps:
-      - name: Download artifacts from all jobs
-        uses: actions/download-artifact@v4
-        with:
-          path: artifacts
-          if-no-files-found: ignore 
-
-      - name: Decide tag / prerelease / names
-        id: vars
+      - name: Publish platform release as soon as it is built
+        if: success() && (runner.os == 'Windows' || github.event.head_commit.message != '1')
+        shell: bash
         env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           COMMIT_MSG: ${{ github.event.head_commit.message }}
           ACTOR: ${{ github.actor }}
           AUTHOR: ${{ github.event.head_commit.author.name }}
         run: |
+          set -euo pipefail
           BRANCH="${GITHUB_REF_NAME}"
           COMMIT="${GITHUB_SHA}"
 
           if [[ "$COMMIT_MSG" == "1" ]]; then
-            echo "tag_name=test-compressed-${{ github.run_id }}" >> $GITHUB_OUTPUT
-            echo "prerelease=true"                         >> $GITHUB_OUTPUT
-            echo "release_name=Test Build (Compressed)"    >> $GITHUB_OUTPUT
-
+            TAG="test-compressed-${GITHUB_RUN_ID}"
+            NAME="Test Build (Compressed)"
+            RELEASE_FLAG="--prerelease"
           elif [[ "$BRANCH" == "master" && "$COMMIT_MSG" =~ ^release ]]; then
-            echo "tag_name=release-${{ github.run_id }}" >> $GITHUB_OUTPUT
-            echo "prerelease=false"                 >> $GITHUB_OUTPUT
-            echo "release_name=Release build"         >> $GITHUB_OUTPUT
+            TAG="release-${GITHUB_RUN_ID}"
+            NAME="Release build"
+            RELEASE_FLAG="--latest"
           elif [[ "$BRANCH" == "master" && ( "$ACTOR" == "dependabot[bot]" || "$AUTHOR" == "dependabot[bot]" || "$COMMIT_MSG" =~ (\[stable\]|\[patch\]|dependabot|security|build\(deps) ) ]]; then
-            echo "tag_name=prerelease-${{ github.run_id }}" >> $GITHUB_OUTPUT
-            echo "prerelease=true"                         >> $GITHUB_OUTPUT
-            echo "release_name=Prerelease build from master STABLE" >> $GITHUB_OUTPUT
+            TAG="prerelease-${GITHUB_RUN_ID}"
+            NAME="Prerelease build from master STABLE"
+            RELEASE_FLAG="--prerelease"
           elif [[ "$BRANCH" == "master" ]]; then
-            echo "tag_name=prerelease-${{ github.run_id }}" >> $GITHUB_OUTPUT
-            echo "prerelease=true"                         >> $GITHUB_OUTPUT
-            echo "release_name=Prerelease build from master" >> $GITHUB_OUTPUT
+            TAG="prerelease-${GITHUB_RUN_ID}"
+            NAME="Prerelease build from master"
+            RELEASE_FLAG="--prerelease"
           else
-            echo "tag_name=beta-${BRANCH}-${{ github.run_id }}" >> $GITHUB_OUTPUT
-            echo "prerelease=true"                              >> $GITHUB_OUTPUT
-            echo "release_name=Beta build from ${BRANCH}"       >> $GITHUB_OUTPUT
+            TAG="beta-${BRANCH}-${GITHUB_RUN_ID}"
+            NAME="Beta build from ${BRANCH}"
+            RELEASE_FLAG="--prerelease"
           fi
 
-          echo "branch=$BRANCH" >> $GITHUB_OUTPUT
-          echo "commit=$COMMIT" >> $GITHUB_OUTPUT
+          shopt -s nullglob
+          FILES=(
+            dist/*.exe
+            dist/*.dmg
+            dist/*.deb
+            dist/*.snap
+            dist/*.rpm
+            dist/*.AppImage
+            dist/*.tar.gz
+            dist/*.blockmap
+            dist/*.yml
+          )
+          if [ ${#FILES[@]} -eq 0 ]; then
+            echo "No distribution artifacts found in dist/"
+            exit 1
+          fi
 
-      - name: Create GitHub Release
-        uses: ncipollo/release-action@v1.14.0
-        with:
-          tag:  ${{ steps.vars.outputs.tag_name }}
-          name: ${{ steps.vars.outputs.release_name }}
-          prerelease: ${{ steps.vars.outputs.prerelease }}
-          body: |
-            **Branch**:  ${{ steps.vars.outputs.branch }}
-            **Commit**:  ${{ steps.vars.outputs.commit }}
-            
-            Built automatically by workflow run ${{ github.run_id }}.
-          artifacts: |
-            artifacts/**/*.dmg
-            artifacts/**/*.AppImage
-            artifacts/**/*.deb
-            artifacts/**/*.rpm
-            artifacts/**/*.snap
-            artifacts/**/*.flatpak
-            artifacts/**/*.tar.gz
-            artifacts/**/*.exe
-            artifacts/**/*.blockmap
-            artifacts/**/*.yml
-          allowUpdates: true 
-        env:
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          BODY=$(printf '**Branch**:  %s\n**Commit**:  %s\n\nBuilt automatically by workflow run %s.' "$BRANCH" "$COMMIT" "$GITHUB_RUN_ID")
+
+          upload_assets() {
+            for attempt in 1 2 3; do
+              if gh release upload "$TAG" "${FILES[@]}" --clobber --repo "$GITHUB_REPOSITORY"; then
+                return 0
+              fi
+              echo "Release upload attempt $attempt failed, retrying..."
+              sleep 10
+            done
+            return 1
+          }
+
+          echo "Publishing ${#FILES[@]} file(s) to release ${TAG}"
+          if gh release view "$TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            upload_assets
+          else
+            if ! gh release create "$TAG" "${FILES[@]}" \
+              --repo "$GITHUB_REPOSITORY" \
+              --target "$COMMIT" \
+              --title "$NAME" \
+              --notes "$BODY" \
+              "$RELEASE_FLAG"; then
+              # Another platform may have created the release concurrently.
+              upload_assets
+            fi
+          fi
