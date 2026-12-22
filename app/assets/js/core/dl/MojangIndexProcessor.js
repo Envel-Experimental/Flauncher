@@ -109,8 +109,15 @@ class MojangIndexProcessor extends IndexProcessor {
     }
 
     async loadAssetIndex(versionJson) {
-        const assetIndexPath = this.getAssetIndexPath(versionJson.assetIndex.id);
-        return await this.loadContentWithRemoteFallback(versionJson.assetIndex.url, assetIndexPath, { algo: HashAlgo.SHA1, value: versionJson.assetIndex.sha1 });
+        const { id, url, sha1, size } = versionJson.assetIndex;
+        const fallbacks = [];
+        // A mirror's ID-only URL can serve a different revision of the same index.
+        if (/^[a-f0-9]{40}$/i.test(sha1) && /^[a-z0-9_.-]+$/i.test(id)) {
+            const pinned = `${MojangIndexProcessor.PISTON_META_BASE}/v1/packages/${sha1.toLowerCase()}/${id}.json`;
+            if (url !== pinned) fallbacks.push(pinned);
+        }
+        return this.loadContentWithRemoteFallback(url, this.getAssetIndexPath(id),
+            { algo: HashAlgo.SHA1, value: sha1 }, fallbacks, size);
     }
 
     async loadVersionJson(version, versionManifest) {

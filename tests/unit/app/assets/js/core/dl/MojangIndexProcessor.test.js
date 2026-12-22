@@ -48,6 +48,19 @@ describe('MojangIndexProcessor', () => {
         global.fetch = jest.fn()
     })
 
+    it('falls back from a stale mirror to the exact asset index revision', async () => {
+        const sha1 = '380c389a7e48a66c5d32e4a2c5f24d2baded9393'
+        const url = 'https://cdn-fox.envel.top/mirror/assets/indexes/5.json'
+        const pinned = `https://piston-meta.mojang.com/v1/packages/${sha1}/5.json`
+        mockFs.readFile.mockResolvedValue('{}')
+        for (const source of [url, pinned]) {
+            await processor.loadAssetIndex({ assetIndex: { id: '5', sha1, url: source, size: 413267 } })
+            expect(mockDownloadFile).toHaveBeenLastCalledWith(expect.objectContaining({
+                url: source, hash: sha1, size: 413267, fallbackUrls: source === pinned ? [] : [pinned]
+            }))
+        }
+    })
+
     describe('loadVersionManifest', () => {
         it('should download and parse the version manifest', async () => {
             const mockManifest = { versions: [{ id: '1.20.1' }] }
