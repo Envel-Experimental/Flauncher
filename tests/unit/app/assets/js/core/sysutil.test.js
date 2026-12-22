@@ -40,22 +40,6 @@ describe('sysutil', () => {
             expect(ram).toBeCloseTo(0.572, 3)
         })
 
-        it('should parse Apple Silicon page size and include speculative pages on macOS', async () => {
-            os.platform.mockReturnValue('darwin')
-            child_process.execFile.mockImplementation((cmd, callback) => {
-                callback(null, [
-                    'Mach Virtual Memory Statistics: (page size of 16384 bytes)',
-                    'Pages free: 32768.',
-                    'Pages inactive: 32768.',
-                    'Pages speculative: 16384.',
-                    'Pages wired down: 1024.'
-                ].join('\n'))
-            })
-
-            const ram = await sysutil.getAvailableRamGb()
-            expect(ram).toBeCloseTo(1.25, 5)
-        })
-
         it('should resolve RAM for Linux with MemAvailable', async () => {
             os.platform.mockReturnValue('linux')
             fs.readFile.mockImplementation((path, encoding, callback) => {

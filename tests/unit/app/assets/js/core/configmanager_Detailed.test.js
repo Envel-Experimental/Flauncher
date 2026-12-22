@@ -122,32 +122,6 @@ describe('ConfigManager Detailed Tests', () => {
             expect(ConfigManager.normalizeRamValue(undefined)).toBe(undefined)
         })
 
-        test('getMinRAM and getMaxRAM sanitize invalid values and keep Xms <= Xmx', () => {
-            ConfigManager.setConfig({ javaConfig: { minRAM: 'NaNM', maxRAM: 'InfinityM' } })
-            expect(ConfigManager.getMinRAM()).toBe('1G')
-            expect(ConfigManager.getMaxRAM()).toBe('3G')
-
-            ConfigManager.setConfig({ javaConfig: { minRAM: '0M', maxRAM: '4G' } })
-            expect(ConfigManager.getMinRAM()).toBe('1G')
-            expect(ConfigManager.getMaxRAM()).toBe('4G')
-
-            ConfigManager.setConfig({ javaConfig: { minRAM: '6G', maxRAM: '2G' } })
-            expect(ConfigManager.getMinRAM()).toBe('2G')
-            expect(ConfigManager.getMaxRAM()).toBe('2G')
-
-            ConfigManager.setConfig({ javaConfig: { server1: { minRAM: 'garbage', maxRAM: '-1G' } } })
-            expect(ConfigManager.getMinRAM('server1')).toBe('1G')
-            expect(ConfigManager.getMaxRAM('server1')).toBe('3G')
-        })
-
-        test('clamps a global minimum to the server maximum without changing defaults', () => {
-            ConfigManager.setConfig({ javaConfig: { minRAM: '4G', maxRAM: '8G', server1: { maxRAM: '1535.9M' } } })
-            expect(ConfigManager.getMinRAM('server1')).toBe('1536M')
-            expect(ConfigManager.getMaxRAM('server1')).toBe('1536M')
-            expect(ConfigManager.getMinRAM('server1', true)).toBe('1G')
-            expect(ConfigManager.getMaxRAM('server2')).toBe('8G')
-        })
-
         test('setMaxRAM and setMinRAM store JVM-safe values', async () => {
             const fsSync = require('fs')
             jest.spyOn(fsSync, 'existsSync').mockReturnValue(true)

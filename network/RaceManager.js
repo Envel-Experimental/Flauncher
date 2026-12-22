@@ -177,9 +177,7 @@ class RaceManager {
             this.fetchAsset(url, {
                 signal: request.signal ? AbortSignal.any([request.signal, abortController.signal]) : abortController.signal,
                 headers: {
-                    'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36 Flauncher/1.0',
-                    'Referer': 'https://minecraft.net/',
-                    'Origin': 'https://minecraft.net'
+                    'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36 Flauncher/1.0'
                 }
             })
                 .then(res => {

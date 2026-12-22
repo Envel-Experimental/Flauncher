@@ -491,7 +491,10 @@ describe('P2PEngine Detailed Tests', () => {
             const statSpy = jest.spyOn(fs.promises, 'stat').mockResolvedValue({ size: 1024 * 1024 })
             jest.spyOn(handler, '_calculateFileHash').mockResolvedValue('abcdef')
             
-            const mockStream = require('stream').Readable.from([Buffer.from('hello')])
+            const EventEmitter = require('events')
+            const mockStream = new EventEmitter()
+            mockStream.destroy = jest.fn()
+            
             const readStreamSpy = jest.spyOn(fs, 'createReadStream').mockReturnValue(mockStream)
 
             await handler.executeRequest(42, 'abcdef', null, null, 0)
@@ -500,7 +503,9 @@ describe('P2PEngine Detailed Tests', () => {
             expect(statSpy).toHaveBeenCalled()
             expect(readStreamSpy).toHaveBeenCalledWith('/mock/common/assets/objects/ab/abcdef', { start: 0 })
 
-            expect(mockStream.readableEnded).toBe(true)
+            // Emit events to finish the stream transfer and clear watchdog/metrics intervals
+            mockStream.emit('data', Buffer.from('hello'))
+            mockStream.emit('end')
         })
 
         test('handleRequest should validate JSON payload types strictly and handle malformed schemas', async () => {

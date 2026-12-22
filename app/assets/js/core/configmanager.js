@@ -478,48 +478,6 @@ function normalizeRamValue(value) {
 
 exports.normalizeRamValue = normalizeRamValue
 
-/**
- * Convert a RAM value to whole megabytes, returning null for invalid input.
- *
- * @param {string} value
- * @returns {number|null}
- */
-function ramValueToMb(value) {
-    const normalized = normalizeRamValue(value)
-    if (typeof normalized !== 'string') return null
-    const match = normalized.trim().match(/^(\d+)([gm])$/i)
-    if (!match) return null
-    const mb = Number(match[1]) * (match[2].toLowerCase() === 'g' ? 1024 : 1)
-    if (!Number.isSafeInteger(mb) || mb <= 0) return null
-    return mb
-}
-
-/**
- * Resolve min/max RAM to JVM-safe values while preserving 0 < Xms <= Xmx.
- * Invalid values fall back to the default config.
- */
-function resolveJavaRam(id, def = false) {
-    const defaults = DEFAULT_CONFIG.javaConfig
-    const cfg = config?.javaConfig?.[id]
-    const globalCfg = config?.javaConfig
-    const pick = (key) => {
-        const defaultVal = defaults[key]
-        if (def) return defaultVal
-        if (cfg && cfg[key]) return cfg[key]
-        if (globalCfg && globalCfg[key]) return globalCfg[key]
-        return defaultVal
-    }
-
-    let minMb = ramValueToMb(pick('minRAM'))
-    let maxMb = ramValueToMb(pick('maxRAM'))
-    if (minMb == null) minMb = ramValueToMb(defaults.minRAM)
-    if (maxMb == null) maxMb = ramValueToMb(defaults.maxRAM)
-    if (minMb > maxMb) minMb = maxMb
-
-    const toRamString = (mb) => mb % 1024 === 0 ? `${mb / 1024}G` : `${mb}M`
-    return { minRAM: toRamString(minMb), maxRAM: toRamString(maxMb) }
-}
-
 function normalizeJavaConfigRam(javaConfig) {
     if (!javaConfig || typeof javaConfig !== 'object') return
     if (typeof javaConfig.minRAM === 'string') {
@@ -695,11 +653,17 @@ exports.getClientToken = () => config?.clientToken || null
 exports.getJavaConfig = () => config?.javaConfig || DEFAULT_CONFIG.javaConfig
 
 exports.getMinRAM = (id, def = false) => {
-    return resolveJavaRam(id, def).minRAM
+    const cfg = config?.javaConfig?.[id]
+    const val = cfg && cfg.minRAM ? (!def ? cfg.minRAM : DEFAULT_CONFIG.javaConfig.minRAM)
+        : ((!def ? config?.javaConfig?.minRAM : DEFAULT_CONFIG.javaConfig.minRAM) || DEFAULT_CONFIG.javaConfig.minRAM)
+    return normalizeRamValue(val)
 }
 
 exports.getMaxRAM = (id, def = false) => {
-    return resolveJavaRam(id, def).maxRAM
+    const cfg = config?.javaConfig?.[id]
+    const val = cfg && cfg.maxRAM ? (!def ? cfg.maxRAM : DEFAULT_CONFIG.javaConfig.maxRAM)
+        : ((!def ? config?.javaConfig?.maxRAM : DEFAULT_CONFIG.javaConfig.maxRAM) || DEFAULT_CONFIG.javaConfig.maxRAM)
+    return normalizeRamValue(val)
 }
 
 exports.getJVMOptions = (id, def = false) => {

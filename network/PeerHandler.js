@@ -17,7 +17,6 @@ const isDev = require('../app/assets/js/core/isdev')
 const RateLimiter = require('../app/assets/js/core/util/RateLimiter')
 
 const hashCache = new Map()
-const pendingHashes = new Map()
 let cachedDataDirReal = null
 let cachedCommonDirReal = null
 
@@ -530,9 +529,10 @@ class PeerHandler {
                 // console.debug(`[P2P Debug] Received Request ${reqId} for ${identifier}...`)
             }
 
+            const isGlobalUpload = ConfigManager.getP2PUploadEnabled()
             const isLocalUpload = ConfigManager.getLocalOptimization() && this.engine.isLocalIP(remoteIP)
 
-            // LAN bypasses credits and bandwidth limits, not disk concurrency.
+            // Bypass limits for LAN peers
             if (!isLocalUpload) {
                 // 2. Fair Usage Check (Soft Ban)
                 const { MIN_CREDITS_TO_START } = require('./constants')
@@ -546,8 +546,14 @@ class PeerHandler {
                     return
                 }
 
+                // Queue request via Engine
+                this.engine.queueRequest(this, reqId, hash, relPath, fileId, startOffset)
+                return // Stop execution here, wait for queue processing
             }
-            this.engine.queueRequest(this, reqId, hash, relPath, fileId, startOffset)
+
+            // LAN peers bypass queue/limits largely, but we could still queue them?
+            // For now, let LAN bypass queue for max speed.
+            this.executeRequest(reqId, hash, relPath, fileId, startOffset)
         } catch (e) {
             if (isDev) console.error('[PeerHandler] Error handling request:', e)
             this.sendError(reqId, 'Internal error')
@@ -654,7 +660,6 @@ class PeerHandler {
 
                 // Get File Size for Credits (using async fs.promises.stat to avoid blocking event loop)
                 const stat = await fs.promises.stat(foundPath)
-                if (this.socket.destroyed) return
                 const sizeMB = stat.size / 1024 / 1024
                 const usageKey = this.getID()
 
@@ -667,9 +672,10 @@ class PeerHandler {
                     }
                 }
 
-                const stream = fs.createReadStream(foundPath, { start: startOffset })
+                this.engine.activeUploads++
                 this.engine.incrementUploadCountForIP(remoteIP)
-                const { promise: finished, resolve: finish } = Promise.withResolvers()
+
+                const stream = fs.createReadStream(foundPath, { start: startOffset })
                 if (isDev) {
                     // console.debug(`[P2P] Serving ${foundPath} to ${remoteIP}`)
                 }
@@ -709,17 +715,18 @@ class PeerHandler {
                 let errorOccurred = false
 
                 const onSocketClose = () => {
-                    errorOccurred = true
-                    cleanup()
+                    if (!stream.destroyed) {
+                        errorOccurred = true 
+                        stream.destroy()
+                    }
                 }
 
                 let isPausedLocal = false
-                let sourceEnded = false
                 const onDrain = () => {
-                    if (!isPausedLocal || cleanupDone) return
-                    isPausedLocal = false
-                    if (sourceEnded) completeUpload()
-                    else source.resume()
+                    if (isPausedLocal && source) {
+                        isPausedLocal = false
+                        source.resume()
+                    }
                 }
 
                 this.socket.on('close', onSocketClose)
@@ -736,7 +743,7 @@ class PeerHandler {
 
                 const watchdog = setInterval(() => {
                     if (this.socket.destroyed) {
-                        onSocketClose()
+                        clearInterval(watchdog)
                         return
                     }
 
@@ -747,7 +754,8 @@ class PeerHandler {
                     if (now - lastActivity > 45000) {
                         errorOccurred = true
                         if (isDev) console.warn(`[P2PEngine] Disconnecting ${remoteIP} due to inactivity (>45s).`)
-                        cleanup()
+                        stream.destroy()
+                        clearInterval(watchdog)
                         return
                     }
 
@@ -776,7 +784,8 @@ class PeerHandler {
                                     // 3 strikes * 15s = 45s max patience for dead/slow peers
                                     errorOccurred = true
                                     if (isDev) console.error(`[P2PEngine] Disconnecting ${remoteIP} due to sustained slow speed.`)
-                                    cleanup()
+                                    stream.destroy()
+                                    clearInterval(watchdog)
                                 }
                             } else {
                                 // Reset strikes if speed recovers
@@ -792,7 +801,6 @@ class PeerHandler {
                 const cleanup = () => {
                     if (cleanupDone) return
                     cleanupDone = true
-                    finish()
 
                     this.uploads.delete(reqId)
 
@@ -820,7 +828,9 @@ class PeerHandler {
                         this.engine.reportUploadStats(speed, isRealFailure)
                     }
 
+                    this.engine.activeUploads = Math.max(0, this.engine.activeUploads - 1)
                     this.engine.decrementUploadCountForIP(remoteIP)
+                    this.engine.onUploadFinished()
 
                     // Refund Logic
                     if (!isLocalUpload) {
@@ -868,21 +878,10 @@ class PeerHandler {
                 if (isDev) {
                     // console.log(`[P2P Debug] Seeding file: ${foundPath} to ${remoteIP}`)
                 }
-                // The file can close while the limiter still holds the last chunk.
-                const completeUpload = () => {
-                    if (cleanupDone) return
-                    try {
-                        this.sendEnd(reqId)
-                    } catch (err) {
-                        errorOccurred = true
-                        console.error('[PeerHandler] Upload completion failed:', err)
-                    } finally {
-                        cleanup()
-                    }
-                }
-                source.once('end', () => {
-                    sourceEnded = true
-                    if (!isPausedLocal) completeUpload()
+                stream.on('end', () => {
+                    this.sendEnd(reqId)
+                    // if (isDev) console.log(`[P2P Debug] Upload Finished: ${foundPath} (${totalBytesSent} bytes)`)
+                    cleanup()
                 })
 
                 stream.on('error', (err) => {
@@ -896,13 +895,8 @@ class PeerHandler {
                     cleanup()
                 })
 
-                source.once('close', () => {
-                    if (!sourceEnded) cleanup()
-                })
-                stream.once('close', () => {
-                    if (!stream.readableEnded) cleanup()
-                })
-                return finished
+                // Allow cleanup via file close?
+                stream.on('close', cleanup)
 
             } else {
                 this.sendError(reqId, 'Not Found')
@@ -1171,9 +1165,7 @@ class PeerHandler {
                 return cached.hash
             }
 
-            const key = `${cacheKey}:${stat.mtimeMs}:${stat.size}`
-            if (pendingHashes.has(key)) return pendingHashes.get(key)
-            const pending = new Promise((resolve, reject) => {
+            const hashVal = await new Promise((resolve, reject) => {
                 const hash = crypto.createHash(algo)
                 const stream = fs.createReadStream(filePath)
                 stream.on('error', reject)
@@ -1200,8 +1192,6 @@ class PeerHandler {
                 }
             })
 
-            pendingHashes.set(key, pending)
-            const hashVal = await pending.finally(() => pendingHashes.delete(key))
             hashCache.set(cacheKey, {
                 hash: hashVal,
                 mtime: stat.mtimeMs,

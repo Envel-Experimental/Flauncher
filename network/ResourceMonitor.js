@@ -53,7 +53,6 @@ class ResourceMonitor extends EventEmitter {
 
         /** @type {ReturnType<typeof setInterval> | null} */
         this.interval = null
-        this.nextStallReport = 0
         this.isMonitoring = false
     }
 
@@ -127,14 +126,7 @@ class ResourceMonitor extends EventEmitter {
 
     _measureLoop() {
         // Reset ELD histogram so each interval gives a fresh delta
-        if (this._eldHistogram) {
-            const peakMs = this._eldHistogram.max / 1e6
-            this._eldHistogram.reset()
-            if (peakMs >= 2000 && Date.now() >= this.nextStallReport) {
-                this.nextStallReport = Date.now() + 300000
-                this.emit('stall', Math.round(peakMs))
-            }
-        }
+        if (this._eldHistogram) this._eldHistogram.reset()
 
         // Supplemental system CPU (all cores averaged)
         const cpus = os.cpus()

@@ -26,37 +26,30 @@ function getAvailableRamGb() {
                 if (err) return reject(err)
 
                 try {
-                    // Apple Silicon uses 16 KiB pages; parse the actual page size
-                    // from the vm_stat header instead of assuming 4 KiB.
-                    const pageSizeMatch = stdout.match(/page size of\s+(\d+)\s+bytes/i)
-                    const parsedPageSize = pageSizeMatch ? parseInt(pageSizeMatch[1], 10) : 0
-                    const pageSize = parsedPageSize > 0 ? parsedPageSize : 4096
-
-                    const freeMatch = stdout.match(/Pages free:\s+(\d+)/)
-                    const inactiveMatch = stdout.match(/Pages inactive:\s+(\d+)/)
-                    const speculativeMatch = stdout.match(/Pages speculative:\s+(\d+)/)
+                    // On macOS, os.freemem() is misleadingly low due to aggressive caching.
+                    // A realistic available memory amount is Total Memory minus Wired Memory.
                     const wiredMatch = stdout.match(/Pages wired down:\s+(\d+)/)
-
-                    if (freeMatch && inactiveMatch) {
-                        // Free + inactive + speculative is a closer estimate of
-                        // reusable memory than total - wired (which overestimates).
-                        const freePages = parseInt(freeMatch[1], 10)
-                        const inactivePages = parseInt(inactiveMatch[1], 10)
-                        const speculativePages = speculativeMatch ? parseInt(speculativeMatch[1], 10) : 0
-                        const availableBytes = (freePages + inactivePages + speculativePages) * pageSize
-                        return resolve(availableBytes / BYTES_PER_GB)
-                    }
-
                     if (wiredMatch) {
-                        // Fallback for minimal vm_stat output without page counters.
-                        const wiredPages = parseInt(wiredMatch[1], 10)
+                        const wiredPages = parseInt(wiredMatch[1])
+                        const pageSize = 4096 // Page size is typically 4096 bytes.
                         const totalBytes = os.totalmem()
                         const wiredBytes = wiredPages * pageSize
-                        const availableBytes = Math.max(0, totalBytes - wiredBytes)
-                        return resolve(availableBytes / BYTES_PER_GB)
-                    }
 
-                    throw new Error('Failed to parse vm_stat output')
+                        const availableBytes = Math.max(0, totalBytes - wiredBytes)
+                        resolve(availableBytes / BYTES_PER_GB)
+                    } else {
+                        // Fallback to free + inactive if wired pages is not found (e.g., in unit tests)
+                        const freeMatch = stdout.match(/Pages free:\s+(\d+)/)
+                        const inactiveMatch = stdout.match(/Pages inactive:\s+(\d+)/)
+                        if (!freeMatch || !inactiveMatch) throw new Error('Failed to parse vm_stat output')
+
+                        const freePages = parseInt(freeMatch[1])
+                        const inactivePages = parseInt(inactiveMatch[1])
+                        const pageSize = 4096
+
+                        const availableBytes = (freePages + inactivePages) * pageSize
+                        resolve(availableBytes / BYTES_PER_GB)
+                    }
                 } catch (e) {
                     reject(e)
                 }
