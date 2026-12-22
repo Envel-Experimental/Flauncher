@@ -91,6 +91,42 @@ function stalledStream(firstChunk) {
     })
 }
 
+function pacedStream(chunks, intervalMs) {
+    let index = 0
+    let pending = false
+    let ended = false
+    return new Readable({
+        read() {
+            if (pending || ended) return
+            if (index >= chunks.length) {
+                ended = true
+                this.push(null)
+                return
+            }
+            pending = true
+            setTimeout(() => {
+                pending = false
+                if (!this.destroyed) this.push(chunks[index++])
+            }, intervalMs)
+        }
+    })
+}
+
+function lateChunkStream(firstChunk, secondChunk, delayMs) {
+    let sentFirst = false
+    return new Readable({
+        read() {
+            if (sentFirst) return
+            sentFirst = true
+            this.push(firstChunk)
+            setTimeout(() => {
+                if (!this.destroyed) this.push(secondChunk)
+            }, delayMs)
+            // Intentionally never push(null): stalls after the second chunk.
+        }
+    })
+}
+
 function webStream(chunks) {
     return Readable.toWeb(nodeStream(chunks))
 }
@@ -233,6 +269,73 @@ describe('DownloadEngine - stability integration', () => {
         const retry = await DownloadEngine.downloadFile(createAsset())
         expect(retry).toEqual(expect.objectContaining({ source: 'p2p', bytes: fullData.length }))
         expect(await fs.readFile(targetPath)).toEqual(fullData)
+    })
+
+    test('reuses a single stall timer across chunks and clears it on completion', async () => {
+        const stallTimeoutMs = 123456
+        const setTimeoutSpy = jest.spyOn(global, 'setTimeout')
+        const clearTimeoutSpy = jest.spyOn(global, 'clearTimeout')
+        try {
+            RaceManager.handle.mockResolvedValue({
+                ok: true,
+                status: 200,
+                p2pStream: pacedStream([fullData.subarray(0, 16), fullData.subarray(16, 128), fullData.subarray(128)], 1),
+                startOffset: 0
+            })
+            const asset = createAsset({ stallTimeoutMs })
+            const result = await DownloadEngine.downloadFile(asset)
+
+            expect(result).toEqual(expect.objectContaining({ source: 'p2p', bytes: fullData.length }))
+            const stallTimers = setTimeoutSpy.mock.calls
+                .map((call, index) => ({ delayMs: call[1], handle: setTimeoutSpy.mock.results[index].value }))
+                .filter(entry => entry.delayMs === stallTimeoutMs)
+            expect(stallTimers).toHaveLength(1)
+            expect(clearTimeoutSpy).toHaveBeenCalledWith(stallTimers[0].handle)
+        } finally {
+            setTimeoutSpy.mockRestore()
+            clearTimeoutSpy.mockRestore()
+        }
+    })
+
+    test('keeps a slow but active download alive beyond the stall timeout', async () => {
+        const chunks = [
+            fullData.subarray(0, 32),
+            fullData.subarray(32, 64),
+            fullData.subarray(64, 96),
+            fullData.subarray(96)
+        ]
+        RaceManager.handle.mockResolvedValue({
+            ok: true,
+            status: 200,
+            p2pStream: pacedStream(chunks, 50),
+            startOffset: 0
+        })
+
+        const asset = createAsset({ stallTimeoutMs: 150 })
+        const result = await DownloadEngine.downloadFile(asset)
+
+        expect(result).toEqual(expect.objectContaining({ source: 'p2p', bytes: fullData.length }))
+        expect(await fs.readFile(targetPath)).toEqual(fullData)
+    })
+
+    test('extends the stall deadline when a late chunk arrives', async () => {
+        RaceManager.handle.mockResolvedValue({
+            ok: true,
+            status: 200,
+            p2pStream: lateChunkStream(fullData.subarray(0, 4), fullData.subarray(4, 8), 70),
+            startOffset: 0
+        })
+
+        const asset = createAsset({ stallTimeoutMs: 120 })
+        const started = Date.now()
+        await expect(DownloadEngine.downloadFile(asset)).rejects.toMatchObject({
+            code: 'DOWNLOAD_STALLED'
+        })
+        const elapsed = Date.now() - started
+        // The second chunk arrives at ~70ms, so the idle window ends at ~190ms.
+        // Aborting at the initial 120ms deadline would mean the timer was not extended.
+        expect(elapsed).toBeGreaterThanOrEqual(165)
+        expect(elapsed).toBeLessThan(2000)
     })
 
     test('hash mismatch deletes temporary file and rejects', async () => {

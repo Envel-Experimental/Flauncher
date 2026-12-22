@@ -354,6 +354,26 @@ describe('RaceManager - High Fidelity Tests', () => {
             expect(abortSignal.aborted).toBe(true)
         })
 
+        test('HTTP win clears the global P2P timeout and detaches its listeners', async () => {
+            const hash = crypto.randomBytes(20).toString('hex')
+            const mockReq = createMockRequest('https://files.com/test.jar', hash)
+
+            const p2pStream = new PassThrough()
+            P2PEngine.requestFile.mockReturnValue(p2pStream)
+            global.fetch.mockResolvedValue({ ok: true, body: new PassThrough() })
+
+            const resultPromise = RaceManager.handle(mockReq)
+            await Promise.resolve()
+            await Promise.resolve()
+            const result = await resultPromise
+
+            expect(result.ok).toBe(true)
+            expect(p2pStream.isGracefulCancel).toBe(true)
+            expect(jest.getTimerCount()).toBe(0)
+            expect(p2pStream.listenerCount('readable')).toBe(0)
+            expect(p2pStream.listenerCount('error')).toBe(1)
+        })
+
         // ── REGRESSION: isGracefulCancel prevents false seeder penalty ─────────
 
         test('REGRESSION: P2P stream gets isGracefulCancel=true when HTTP wins', async () => {

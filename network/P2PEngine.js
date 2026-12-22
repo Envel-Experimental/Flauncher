@@ -456,6 +456,7 @@ class P2PEngine extends EventEmitter {
                         }
                         const onConn = () => finish(true)
                         this._discoveryTimer = setTimeout(() => finish(false), 10_000)
+                        if (this._discoveryTimer.unref) this._discoveryTimer.unref()
                         this._cancelDiscovery = () => finish(false)
                         this.once('peer_added', onConn)
                     })

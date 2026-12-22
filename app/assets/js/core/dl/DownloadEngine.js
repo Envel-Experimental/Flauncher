@@ -447,6 +447,7 @@ async function downloadFile(asset, onProgress, forceHTTP = false, instantDefer =
             let progressStream = null;
             let stallTimer = null;
             let stallError = null;
+            let lastActivityAt = Date.now();
             const stallTimeoutMs = Number.isFinite(asset.stallTimeoutMs) && asset.stallTimeoutMs > 0
                 ? asset.stallTimeoutMs
                 : DOWNLOAD_STALL_TIMEOUT_MS;
@@ -457,23 +458,33 @@ async function downloadFile(asset, onProgress, forceHTTP = false, instantDefer =
                     stallTimer = null;
                 }
             };
-            const armStallTimer = () => {
+            const scheduleStallCheck = (delayMs) => {
                 clearStallTimer();
-                stallTimer = setTimeout(() => {
-                    stallError = Object.assign(
-                        new Error(`Download stalled (no data for ${stallTimeoutMs}ms): ${asset.id || assetPath}`),
-                        { code: 'DOWNLOAD_STALLED' }
-                    );
-                    for (const s of [sourceStream, progressStream, fileStream]) {
-                        try {
-                            if (s && !s.destroyed && typeof s.destroy === 'function') s.destroy(stallError);
-                        } catch (e) { /* ignore */ }
-                    }
-                }, stallTimeoutMs);
+                stallTimer = setTimeout(checkStall, Math.max(1, delayMs));
                 if (stallTimer && typeof stallTimer.unref === 'function') stallTimer.unref();
             };
-            const resetStallTimer = () => {
-                if (!stallError) armStallTimer();
+            const checkStall = () => {
+                stallTimer = null;
+                if (stallError) return;
+                const idleMs = Date.now() - lastActivityAt;
+                if (idleMs < stallTimeoutMs) {
+                    // A chunk arrived while the timer was armed. Re-check after the
+                    // remaining idle window instead of re-arming on every chunk.
+                    scheduleStallCheck(stallTimeoutMs - idleMs);
+                    return;
+                }
+                stallError = Object.assign(
+                    new Error(`Download stalled (no data for ${stallTimeoutMs}ms): ${asset.id || assetPath}`),
+                    { code: 'DOWNLOAD_STALLED' }
+                );
+                for (const s of [sourceStream, progressStream, fileStream]) {
+                    try {
+                        if (s && !s.destroyed && typeof s.destroy === 'function') s.destroy(stallError);
+                    } catch (e) { /* ignore */ }
+                }
+            };
+            const noteStallActivity = () => {
+                lastActivityAt = Date.now();
             };
 
             try {
@@ -493,7 +504,7 @@ async function downloadFile(asset, onProgress, forceHTTP = false, instantDefer =
                 progressStream = new Transform({
                     transform(chunk, encoding, callback) {
                         loaded += chunk.length;
-                        resetStallTimer();
+                        noteStallActivity();
                         const now = Date.now();
                         if (onProgress && (now - lastProgressTime >= 100 || loaded === total)) {
                             onProgress(loaded);
@@ -504,8 +515,10 @@ async function downloadFile(asset, onProgress, forceHTTP = false, instantDefer =
                     }
                 });
 
-                armStallTimer();
+                lastActivityAt = Date.now();
+                scheduleStallCheck(stallTimeoutMs);
                 await pipeline(sourceStream, progressStream, fileStream);
+                if (stallError) throw stallError;
             } catch (err) {
                 if (fileStream && !fileStream.destroyed && typeof fileStream.destroy === 'function') {
                     try { fileStream.destroy() } catch (e) { /* Ignored */ }

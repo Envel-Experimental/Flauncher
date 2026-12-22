@@ -152,6 +152,8 @@ class RaceManager {
         const startOffset = prefixHash && Number.isSafeInteger(offset) && offset > 0 && offset < expectedSize ? offset : 0
         const abortController = new AbortController()
         let httpWon = false
+        /** @type {(() => void) | null} */
+        let releaseGlobalP2P = null
 
         // Check for Skip P2P Header or Size Limit (Security)
         let skipP2P = false
@@ -176,6 +178,7 @@ class RaceManager {
                 abortController.abort();
                 reject(new Error('HTTP Timeout'));
             }, 10000); // 10s timeout for HTTP
+            if (httpTimeout && typeof httpTimeout.unref === 'function') httpTimeout.unref()
 
             this.fetchAsset(url, {
                 signal: request.signal ? AbortSignal.any([request.signal, abortController.signal]) : abortController.signal,
@@ -235,6 +238,7 @@ class RaceManager {
                                 this.discoveryPromise = null
                                 resolve(false)
                             }, 5000)
+                            if (timeout && typeof timeout.unref === 'function') timeout.unref()
                             const onPeerFound = () => {
                                 clearTimeout(timeout)
                                 this.discoveryPromise = null
@@ -255,8 +259,30 @@ class RaceManager {
                 if (httpWon || request.signal?.aborted) return reject(new Error('P2P cancelled'))
                 globalP2PStream = P2PEngine.requestFile(hash, expectedSize, relPath, fileId, startOffset)
 
+                let cleanedUp = false
+                let timeout = null
+                const cleanup = () => {
+                    if (cleanedUp) return
+                    cleanedUp = true
+                    if (timeout) {
+                        clearTimeout(timeout)
+                        timeout = null
+                    }
+                    globalP2PStream.off('readable', onReadable);
+                    globalP2PStream.off('error', onError)
+                    // CRITICAL: Add no-op error listener to prevent crash if
+                    // the stream fails later (after we stop caring)
+                    globalP2PStream.on('error', () => { /* Ignored: post-finalization failure */ })
+                }
+                releaseGlobalP2P = () => {
+                    cleanup()
+                    if (globalP2PStream && !globalP2PStream.destroyed && typeof globalP2PStream.destroy === 'function') {
+                        try { globalP2PStream.destroy() } catch (_) { /* ignore */ }
+                    }
+                }
+
                 // Timeout P2P strictly to avoid waiting too long if HTTP is also slow/failing
-                const timeout = setTimeout(() => {
+                timeout = setTimeout(() => {
                     cleanup()
                     // Stop the orphaned P2P transfer so it does not hold requests/sockets open.
                     if (globalP2PStream && !globalP2PStream.destroyed && typeof globalP2PStream.destroy === 'function') {
@@ -267,26 +293,18 @@ class RaceManager {
                     }
                     reject(new Error('Global P2P Timeout'))
                 }, 60000) // 60s Soft Timeout for First Byte
+                if (timeout && typeof timeout.unref === 'function') timeout.unref()
 
                 const onReadable = () => {
-                    clearTimeout(timeout)
                     cleanup()
                     resolve({ type: 'global_p2p', result: globalP2PStream })
                 }
                 const onError = (err) => {
-                    clearTimeout(timeout)
                     cleanup()
                     /* if (isDev && P2PEngine.peers.length > 0 && !err.message.includes('Not Found')) {
                         console.warn(`[RaceManager] P2P Leg Failed for ${hash.substring(0, 8)}: ${err.message}`)
                     } */
                     reject(err)
-                }
-                const cleanup = () => {
-                    globalP2PStream.off('readable', onReadable);
-                    globalP2PStream.off('error', onError)
-                    // CRITICAL: Add no-op error listener to prevent crash if 
-                    // the stream fails later (after we stop caring)
-                    globalP2PStream.on('error', () => { /* Ignored: post-finalization failure */ })
                 }
                 globalP2PStream.on('readable', onReadable)
                 globalP2PStream.on('error', onError)
@@ -313,6 +331,10 @@ class RaceManager {
                     // in P2PEngine won't penalize a seeder that was actually working fine —
                     // it just lost the race to an HTTP mirror that happened to respond first.
                     globalP2PStream.isGracefulCancel = true
+                }
+                if (releaseGlobalP2P) {
+                    releaseGlobalP2P()
+                } else if (globalP2PStream) {
                     globalP2PStream.destroy()
                 }
 
@@ -331,6 +353,10 @@ class RaceManager {
             // All failed? Should not happen if HTTP is valid.
             if (globalP2PStream) {
                 globalP2PStream.isGracefulCancel = true
+            }
+            if (releaseGlobalP2P) {
+                releaseGlobalP2P()
+            } else if (globalP2PStream) {
                 globalP2PStream.destroy()
             }
             abortController.abort()
