@@ -240,7 +240,7 @@ class P2PEngine extends EventEmitter {
         const isEffectivelyPassive = this.profile.passive || !ConfigManager.getP2PUploadEnabled() || NodeAdapter.isCritical()
 
         const localPeers = this.peers.filter(p => {
-            const ip = p.socket.remoteAddress || p.info?.peer?.host || (p.socket.rawStream?.remoteAddress)
+            const ip = p.socket?.remoteAddress || p.info?.peer?.host || p.socket?.rawStream?.remoteAddress
             return this.isLocalIP(ip)
         }).length
         const globalPeers = Math.max(0, this.peers.length - localPeers)
@@ -669,7 +669,7 @@ class P2PEngine extends EventEmitter {
             })
 
             // ── Dispatch request ───────────────────────────────────────────
-            const useBatching = peer.batchSupport && expectedSize > 0 && expectedSize < 1_048_576 && !relPath
+            const useBatching = startOffset === 0 && peer.batchSupport && expectedSize > 0 && expectedSize < 1_048_576 && !relPath
             if (useBatching) {
                 let batches = this.batchQueue.get(peer)
                 if (!batches) { batches = []; this.batchQueue.set(peer, batches) }

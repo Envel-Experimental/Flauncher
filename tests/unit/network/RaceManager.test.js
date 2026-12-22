@@ -1,3 +1,4 @@
+/** @jest-environment node */
 const { PassThrough, Readable } = require('stream')
 const crypto = require('crypto')
 
@@ -102,6 +103,43 @@ describe('RaceManager - High Fidelity Tests', () => {
         P2PEngine.getLoadStatus.mockReturnValue('overloaded')
         await expect(RaceManager.handle(createMockRequest('https://files.com/test.jar', 'a'.repeat(40)))).rejects.toThrow()
         expect(cancel).toHaveBeenCalledTimes(1)
+    })
+
+    test('Does not start a late peer request after HTTP wins', async () => {
+        P2PEngine.peers = []
+        global.fetch.mockResolvedValue({ ok: true, body: new PassThrough() })
+        await RaceManager.handle(createMockRequest('https://files.com/file', 'a'.repeat(40)))
+        P2PEngine.once.mock.calls[0][1]()
+        await Promise.resolve()
+        expect(P2PEngine.requestFile).not.toHaveBeenCalled()
+    })
+
+    test.each(['bytes 3-5/6', 'bytes 2-5/6'])('Checks resumed range %s', async range => {
+        const req = new Request('https://files.com/file', { headers: {
+            'X-File-Hash': 'a'.repeat(40), 'X-Start-Offset': '3', 'X-Expected-Size': '6', 'X-Skip-P2P': 'true'
+        } })
+        const res = new Response('def', { status: 206, headers: { 'Content-Range': range } })
+        global.fetch.mockResolvedValue(res)
+        const result = RaceManager.handle(req, require('crypto').createHash('sha1').update('abc'))
+        if (range === 'bytes 3-5/6') await expect(result).resolves.toBe(res)
+        else await expect(result).rejects.toThrow('Invalid Content-Range')
+        expect(global.fetch.mock.calls[0][1].headers.Range).toBe('bytes=3-')
+    })
+
+    test('Verifies resumed peer data against the full hash', async () => {
+        jest.useRealTimers()
+        const crypto = require('crypto')
+        const hash = crypto.createHash('sha1').update('abcdef').digest('hex')
+        const req = new Request('https://files.com/file', { headers: {
+            'X-File-Hash': hash, 'X-Start-Offset': '3', 'X-Expected-Size': '6'
+        } })
+        ConfigManager.getP2POnlyMode.mockReturnValue(true)
+        P2PEngine.requestFile.mockReturnValue(new PassThrough().end('def'))
+        const res = await RaceManager.handle(req, crypto.createHash('sha1').update('abc'))
+        expect(P2PEngine.requestFile.mock.calls[0][4]).toBe(3)
+        let data = ''
+        for await (const chunk of res.p2pStream) data += chunk
+        expect(data).toBe('def')
     })
 
     describe('Racing Logic (The Heart)', () => {

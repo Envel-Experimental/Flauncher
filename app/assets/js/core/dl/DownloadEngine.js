@@ -382,7 +382,16 @@ async function downloadFile(asset, onProgress, forceHTTP = false, instantDefer =
             // Construct headers
             const headers = new Headers();
             if (asset.size) headers.append('X-Expected-Size', asset.size.toString());
-            if (startOffset > 0) headers.append('X-Start-Offset', startOffset.toString()); // Hint for P2P/RaceManager
+            let prefixHash = null;
+            if (startOffset > 0 && hash && currentHash === hash && !asset.force) {
+                prefixHash = require('crypto').createHash(algo.toLowerCase().replace('-', ''));
+                for await (const chunk of fsSync.createReadStream(tempPath, { end: startOffset - 1 })) {
+                    prefixHash.update(chunk);
+                }
+                headers.append('X-Start-Offset', startOffset.toString());
+            } else {
+                startOffset = 0;
+            }
             if (assetPath) {
                 const dataDir = ConfigManager.getDataDirectory().trim();
                 const relPath = path.relative(dataDir, assetPath).replace(/\\/g, '/');
@@ -400,12 +409,10 @@ async function downloadFile(asset, onProgress, forceHTTP = false, instantDefer =
             // Use RaceManager
             const req = new Request(currentUrl, { headers });
 
-            const response = await RaceManager.handle(req);
+            const response = await RaceManager.handle(req, prefixHash);
 
             if (!response.ok) throw new Error(`RaceManager failed: ${response.status}`);
 
-            const tempPath = decodedPath + '.tmp';
-            
             // Wait for a write slot (I/O throttling)
             while (activeWrites >= MAX_CONCURRENT_WRITES) {
                 await sleep(4);

@@ -92,7 +92,7 @@ class RaceManager {
      * Intercepts and handles the request using a Racing strategy.
      * @param {Request} request
      */
-    async handle(request) {
+    async handle(request, prefixHash = null) {
         const url_orig = request.url || ''
         // if (isDev) console.debug(`[RaceManager] handle() called: ${url_orig.substring(0, 100)}`)
         let url = url_orig
@@ -148,7 +148,10 @@ class RaceManager {
         }
 
         const algo = hash ? (hash.length === 64 ? 'sha256' : 'sha1') : 'none'
+        const offset = Number(request.headers.get('X-Start-Offset'))
+        const startOffset = prefixHash && Number.isSafeInteger(offset) && offset > 0 && offset < expectedSize ? offset : 0
         const abortController = new AbortController()
+        let httpWon = false
 
         // Check for Skip P2P Header or Size Limit (Security)
         let skipP2P = false
@@ -177,6 +180,7 @@ class RaceManager {
             this.fetchAsset(url, {
                 signal: request.signal ? AbortSignal.any([request.signal, abortController.signal]) : abortController.signal,
                 headers: {
+                    ...(startOffset ? { Range: `bytes=${startOffset}-` } : {}),
                     'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36 Flauncher/1.0'
                 }
             })
@@ -187,6 +191,10 @@ class RaceManager {
                         const err = new Error(`HTTP ${res.status} (${res.statusText}) for ${url}`);
                         err.status = res.status;
                         throw err;
+                    }
+                    if (res.status === 206 && (!startOffset || res.headers?.get('content-range') !== `bytes ${startOffset}-${expectedSize - 1}/${expectedSize}`)) {
+                        res.body?.cancel?.().catch(() => {})
+                        throw new Error('Invalid Content-Range')
                     }
                     if (!res.body) throw new Error('HTTP No Body');
                     resolve({ type: 'http', result: res });
@@ -244,7 +252,8 @@ class RaceManager {
                     }
                 }
 
-                globalP2PStream = P2PEngine.requestFile(hash, expectedSize, relPath, fileId)
+                if (httpWon || request.signal?.aborted) return reject(new Error('P2P cancelled'))
+                globalP2PStream = P2PEngine.requestFile(hash, expectedSize, relPath, fileId, startOffset)
 
                 // Timeout P2P strictly to avoid waiting too long if HTTP is also slow/failing
                 const timeout = setTimeout(() => {
@@ -292,9 +301,9 @@ class RaceManager {
                 this.logSuccess(hash)
                 this.p2pConsecutiveWins++
                 if (this.p2pConsecutiveWins >= 10) { NodeAdapter.boostWeight(); this.p2pConsecutiveWins = 0 }
-                return this._createVerifiedStream(winner.result, algo, hash, expectedSize)
+                return this._createVerifiedStream(winner.result, algo, hash, startOffset ? prefixHash : null)
             } else {
-                // HTTP Won
+                httpWon = true
                 if (globalP2PStream) {
                     // CRITICAL FIX: Mark the stream as intentionally cancelled so _raceRequests
                     // in P2PEngine won't penalize a seeder that was actually working fine —
@@ -323,6 +332,7 @@ class RaceManager {
             abortController.abort()
 
             if (err.name === 'AggregateError') {
+                err.message = err.errors.map(e => e.message).join(' | ')
                 if (isDev) {
                     console.error(`[RaceManager] Both legs failed for ${url}:`, err.errors.map(e => e.message).join(' | '));
                 }
@@ -343,9 +353,10 @@ class RaceManager {
     /**
      * Helper to create a verified response stream.
      */
-    _createVerifiedStream(sourceStream, algo, hash, expectedSize) {
-        // Verify Integrity
-        const verifier = new HashVerifierStream(algo, hash, expectedSize)
+    _createVerifiedStream(sourceStream, algo, hash, prefixHash = null) {
+        const verifier = new HashVerifierStream(algo, hash)
+        // The peer sends only the suffix; verify it against the entire file.
+        if (prefixHash) verifier.hasher = prefixHash
 
         // Ensure errors from the source stream are handled and propagated
         sourceStream.on('error', (err) => {
