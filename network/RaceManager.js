@@ -10,6 +10,7 @@ const isDev = require('../app/assets/js/core/isdev')
 class RaceManager {
 
     constructor() {
+        this.fetchAsset = (url, options) => fetch(url, options)
         this.p2pConsecutiveWins = 0
         this.failureBuffer = []
         this.failureFlushTimer = null
@@ -76,6 +77,13 @@ class RaceManager {
         if (this.failureFlushTimer.unref) this.failureFlushTimer.unref()
     }
 
+    useDownloadSession(session) {
+        // Chromium streams avoid undici's paused-parser assertion on socket close.
+        this.fetchAsset = (url, options) => session.fetch(url, {
+            ...options, credentials: 'omit', cache: 'no-store'
+        })
+    }
+
     isBusy() {
         return TrafficState.isBusy()
     }
@@ -131,7 +139,8 @@ class RaceManager {
 
         // If no hash found and no identification, fallback to direct HTTP
         if (!hash && !fileId && !relPath) {
-            return fetch(url, {
+            return this.fetchAsset(url, {
+                signal: request.signal,
                 headers: {
                     'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36 Flauncher/1.0'
                 }
@@ -165,8 +174,8 @@ class RaceManager {
                 reject(new Error('HTTP Timeout'));
             }, 10000); // 10s timeout for HTTP
 
-            fetch(url, {
-                signal: abortController.signal,
+            this.fetchAsset(url, {
+                signal: request.signal ? AbortSignal.any([request.signal, abortController.signal]) : abortController.signal,
                 headers: {
                     'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36 Flauncher/1.0',
                     'Referer': 'https://minecraft.net/',
@@ -176,6 +185,7 @@ class RaceManager {
                 .then(res => {
                     clearTimeout(httpTimeout);
                     if (!res.ok) {
+                        res.body?.cancel?.().catch(() => {})
                         const err = new Error(`HTTP ${res.status} (${res.statusText}) for ${url}`);
                         err.status = res.status;
                         throw err;

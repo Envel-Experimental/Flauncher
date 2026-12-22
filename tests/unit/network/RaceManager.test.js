@@ -78,6 +78,29 @@ describe('RaceManager - High Fidelity Tests', () => {
         }
     })
 
+    test.each([null, 'a'.repeat(40)])('Chromium streams assets without Node fetch (hash: %s)', async hash => {
+        const response = { ok: true, body: new PassThrough() }
+        const session = { fetch: jest.fn().mockResolvedValue(response) }
+        RaceManager.useDownloadSession(session)
+        P2PEngine.requestFile.mockReturnValue(new PassThrough())
+        const req = createMockRequest('mc-asset://libraries.minecraft.net/test.jar', hash)
+        const controller = new AbortController()
+        req.signal = controller.signal
+        await expect(RaceManager.handle(req)).resolves.toBe(response)
+        expect(global.fetch).not.toHaveBeenCalled()
+        expect(session.fetch).toHaveBeenCalledWith('https://libraries.minecraft.net/test.jar', expect.objectContaining({ credentials: 'omit', cache: 'no-store' }))
+        controller.abort()
+        expect(session.fetch.mock.calls[0][1].signal.aborted).toBe(true)
+    })
+
+    test('Cancels HTTP error bodies before retry', async () => {
+        const cancel = jest.fn().mockResolvedValue(undefined)
+        global.fetch.mockResolvedValue({ ok: false, status: 503, body: { cancel } })
+        P2PEngine.getLoadStatus.mockReturnValue('overloaded')
+        await expect(RaceManager.handle(createMockRequest('https://files.com/test.jar', 'a'.repeat(40)))).rejects.toThrow()
+        expect(cancel).toHaveBeenCalledTimes(1)
+    })
+
     describe('Racing Logic (The Heart)', () => {
         
         test('Scenario: HTTP wins quickly, P2P is canceled', async () => {

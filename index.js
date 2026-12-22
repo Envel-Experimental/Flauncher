@@ -58,6 +58,8 @@ app.on('ready', async () => {
         console.log('[Main] Registering protocol handlers...')
 
         // 3. Register Protocols
+        // Keep asset requests outside the default session's mc-asset redirect loop.
+        RaceManager.useDownloadSession(session.fromPartition('game-downloads', { cache: false }))
         protocol.handle('mc-asset', (req) => RaceManager.handle(req))
 
         // 4. Load Config
