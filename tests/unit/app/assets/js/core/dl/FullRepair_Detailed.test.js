@@ -163,4 +163,43 @@ describe('FullRepair Detailed Tests', () => {
         const count = await repair.verifyFiles()
         expect(count).toBe(3)
     })
+
+    test('verifyFiles deduplicates assets that resolve to the same target path', async () => {
+        const mip = require('@core/dl/MojangIndexProcessor').MojangIndexProcessor
+        const dip = require('@core/dl/DistributionIndexProcessor').DistributionIndexProcessor
+
+        mip.mockImplementationOnce(() => ({
+            init: jest.fn().mockResolvedValue(),
+            totalStages: jest.fn().mockReturnValue(1),
+            validate: jest.fn().mockResolvedValue({
+                'a1': [{ id: 'a1', size: 100, path: '/common/assets/ab/abc' }],
+                'a2': [{ id: 'a2', size: 100, path: '/common/assets/ab/abc' }]
+            }),
+            postDownload: jest.fn().mockResolvedValue()
+        }))
+
+        dip.mockImplementationOnce(() => ({
+            init: jest.fn().mockResolvedValue(),
+            totalStages: jest.fn().mockReturnValue(1),
+            validate: jest.fn().mockResolvedValue({
+                'a3': [{ id: 'a3', size: 50, path: '/common/assets/cd/cde' }]
+            }),
+            postDownload: jest.fn().mockResolvedValue()
+        }))
+
+        const repair = new FullRepair('/common', '/instance', '/launcher', 'serverId', false, [])
+        const count = await repair.verifyFiles()
+
+        expect(count).toBe(2)
+        expect(repair.assets.map(a => a.id)).toEqual(['a1', 'a3'])
+
+        const onProgress = jest.fn()
+        await repair.download(onProgress)
+        expect(DownloadEngine.downloadQueue).toHaveBeenCalledWith(
+            expect.arrayContaining([expect.objectContaining({ id: 'a1' }), expect.objectContaining({ id: 'a3' })]),
+            expect.any(Function)
+        )
+        expect(DownloadEngine.downloadQueue.mock.calls[0][0]).toHaveLength(2)
+        expect(onProgress).toHaveBeenCalledWith(100)
+    })
 })

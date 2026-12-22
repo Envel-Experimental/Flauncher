@@ -47,6 +47,9 @@ let activeWrites = 0;
 let lastCleanup = 0;
 const CLEANUP_INTERVAL = 1000 * 60 * 60; // Run at most once per hour
 
+// A transfer that produces no bytes for this long is treated as dead and aborted.
+const DOWNLOAD_STALL_TIMEOUT_MS = 45 * 1000;
+
 /**
  * Clears old `.tmp` files left over from failed downloads.
  * 
@@ -417,11 +420,22 @@ async function downloadFile(asset, onProgress, forceHTTP = false, instantDefer =
             while (activeWrites >= MAX_CONCURRENT_WRITES) {
                 await sleep(4);
             }
-            // Resumption safety: only append if response was partial (206) or P2P with offset
-            const isPartialResponse = (response.p2pStream && startOffset > 0) || response.status === 206;
-            if (!isPartialResponse && startOffset > 0) {
-                startOffset = 0;
+            // Resumption safety: append only when the consumed response actually starts
+            // at a non-zero offset. A P2P/HTTP response may ignore our Range request and
+            // deliver the full file; appending it to a partial .tmp would corrupt it.
+            let responseStartOffset = 0;
+            if (response.p2pStream) {
+                const hasExplicitOffset = Object.prototype.hasOwnProperty.call(response, 'startOffset') && Number.isSafeInteger(response.startOffset);
+                if (hasExplicitOffset) {
+                    responseStartOffset = response.startOffset > 0 ? response.startOffset : 0;
+                } else if (startOffset > 0) {
+                    responseStartOffset = startOffset; // legacy responses without startOffset
+                }
+            } else if (response.status === 206 && startOffset > 0) {
+                responseStartOffset = startOffset;
             }
+            const isPartialResponse = responseStartOffset > 0;
+            startOffset = responseStartOffset;
 
             // Progress tracking wrapper
             let loaded = startOffset;
@@ -429,57 +443,76 @@ async function downloadFile(asset, onProgress, forceHTTP = false, instantDefer =
 
             activeWrites++;
             let fileStream;
-            try {
-                try {
-                    fileStream = fsSync.createWriteStream(tempPath, { flags: isPartialResponse && startOffset > 0 ? 'a' : 'w' });
-                } catch (e) {
-                    throw e;
+            let sourceStream = null;
+            let progressStream = null;
+            let stallTimer = null;
+            let stallError = null;
+            const stallTimeoutMs = Number.isFinite(asset.stallTimeoutMs) && asset.stallTimeoutMs > 0
+                ? asset.stallTimeoutMs
+                : DOWNLOAD_STALL_TIMEOUT_MS;
+
+            const clearStallTimer = () => {
+                if (stallTimer) {
+                    clearTimeout(stallTimer);
+                    stallTimer = null;
                 }
+            };
+            const armStallTimer = () => {
+                clearStallTimer();
+                stallTimer = setTimeout(() => {
+                    stallError = Object.assign(
+                        new Error(`Download stalled (no data for ${stallTimeoutMs}ms): ${asset.id || assetPath}`),
+                        { code: 'DOWNLOAD_STALLED' }
+                    );
+                    for (const s of [sourceStream, progressStream, fileStream]) {
+                        try {
+                            if (s && !s.destroyed && typeof s.destroy === 'function') s.destroy(stallError);
+                        } catch (e) { /* ignore */ }
+                    }
+                }, stallTimeoutMs);
+                if (stallTimer && typeof stallTimer.unref === 'function') stallTimer.unref();
+            };
+            const resetStallTimer = () => {
+                if (!stallError) armStallTimer();
+            };
+
+            try {
+                fileStream = fsSync.createWriteStream(tempPath, { flags: isPartialResponse ? 'a' : 'w' });
 
                 let lastProgressTime = 0;
 
                 // Direct Node Stream (P2P / RaceManager optimized)
                 if (response.p2pStream) {
-                    const progressStream = new Transform({
-                        transform(chunk, encoding, callback) {
-                            loaded += chunk.length;
-                            const now = Date.now();
-                            if (onProgress && (now - lastProgressTime >= 100 || loaded === total)) {
-                                onProgress(loaded);
-                                lastProgressTime = now;
-                            }
-                            this.push(chunk);
-                            callback();
-                        }
-                    });
-                    await pipeline(response.p2pStream, progressStream, fileStream);
-                }
-                // Web Response Body (Standard HTTP)
-                else if (response.body) {
-                    const nodeStream = Readable.fromWeb(response.body);
-                    const progressStream = new Transform({
-                        transform(chunk, encoding, callback) {
-                            loaded += chunk.length;
-                            const now = Date.now();
-                            if (onProgress && (now - lastProgressTime >= 100 || loaded === total)) {
-                                onProgress(loaded);
-                                lastProgressTime = now;
-                            }
-                            this.push(chunk);
-                            callback();
-                        }
-                    });
-
-                    await pipeline(nodeStream, progressStream, fileStream);
+                    sourceStream = response.p2pStream;
+                } else if (response.body) {
+                    sourceStream = Readable.fromWeb(response.body);
                 } else {
                     throw new Error('No body in response');
                 }
+
+                progressStream = new Transform({
+                    transform(chunk, encoding, callback) {
+                        loaded += chunk.length;
+                        resetStallTimer();
+                        const now = Date.now();
+                        if (onProgress && (now - lastProgressTime >= 100 || loaded === total)) {
+                            onProgress(loaded);
+                            lastProgressTime = now;
+                        }
+                        this.push(chunk);
+                        callback();
+                    }
+                });
+
+                armStallTimer();
+                await pipeline(sourceStream, progressStream, fileStream);
             } catch (err) {
-                if (fileStream && !fileStream.destroyed) {
+                if (fileStream && !fileStream.destroyed && typeof fileStream.destroy === 'function') {
                     try { fileStream.destroy() } catch (e) { /* Ignored */ }
                 }
-                throw err;
+                throw stallError || err;
             } finally {
+                clearStallTimer();
                 activeWrites--;
             }
 

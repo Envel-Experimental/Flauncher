@@ -6,7 +6,7 @@ const HyperDHT = require('hyperdht')
 const b4a = require('b4a')
 const crypto = require('crypto')
 const { EventEmitter } = require('events')
-const { Readable } = require('stream')
+const { Readable, PassThrough } = require('stream')
 
 const Config = require('./config')
 const NodeAdapter = require('./NodeAdapter')
@@ -65,6 +65,8 @@ class P2PEngine extends EventEmitter {
 
         /** @type {Promise<boolean> | null} */
         this._discoveryPromise = null
+        /** @type {(() => void) | null} */
+        this._cancelDiscovery = null
         this._discoveryLogThrottled = false
 
         // Batching
@@ -193,8 +195,11 @@ class P2PEngine extends EventEmitter {
         this.stopping = true
 
         // ── Clear all pending request timeouts first ──────────────────────────
-        for (const req of this.requests.values()) {
+        for (const req of Array.from(this.requests.values())) {
             if (req.timeoutId) clearTimeout(req.timeoutId)
+            if (req.stream && typeof req.stream.destroy === 'function' && !req.stream.destroyed) {
+                try { req.stream.destroy() } catch (_) { /* ignore */ }
+            }
             req.reject(new Error('P2P Engine stopped'))
         }
         this.requests.clear()
@@ -203,7 +208,11 @@ class P2PEngine extends EventEmitter {
         this._clearTimer('_memCleanupInterval', true)
         this._clearTimer('_scoreUpdateInterval', true)
         this._clearTimer('_dhtReadyTimer')
-        this._clearTimer('_discoveryTimer')
+        if (this._cancelDiscovery) {
+            this._cancelDiscovery()
+        } else {
+            this._clearTimer('_discoveryTimer')
+        }
         this._clearTimer('_batchFlushTimer')
         this._clearTimer('_restartTimer')
         this.batchFlushScheduled = false
@@ -416,31 +425,38 @@ class P2PEngine extends EventEmitter {
     requestFile(hash, expectedSize = 0, relPath = null, fileId = null, startOffset = 0) {
         const stream = new Readable({ read() {} })
         this._handleRequestAsync(stream, hash, expectedSize, relPath, fileId, startOffset)
-            .catch(err => { if (!stream.destroyed) stream.emit('error', err) })
+            .catch(err => { if (!stream.destroyed) stream.destroy(err) })
         return stream
     }
 
     async _handleRequestAsync(stream, hash, expectedSize, relPath, fileId, startOffset) {
         const attempted = new Set()
         const getMaxAttempts = () => Math.max(10, this.peers.length + 2)
+        let lastFailedError = null
 
         for (let i = 0; i < getMaxAttempts(); i++) {
+            if (this.stopping) {
+                if (!stream.destroyed) stream.destroy(new Error('P2P Engine stopped'))
+                return
+            }
             // ── Wait for peers if needed ──────────────────────────────────────
             if (this.peers.length === 0) {
                 if (!this._discoveryPromise) {
                     this._discoveryPromise = new Promise(resolve => {
-                        const onConn = () => {
+                        let settled = false
+                        const finish = found => {
+                            if (settled) return
+                            settled = true
                             this.off('peer_added', onConn)
                             clearTimeout(this._discoveryTimer)
                             this._discoveryTimer = null
                             this._discoveryPromise = null
-                            resolve(true)
+                            this._cancelDiscovery = null
+                            resolve(found)
                         }
-                        this._discoveryTimer = setTimeout(() => {
-                            this.off('peer_added', onConn)
-                            this._discoveryPromise = null
-                            resolve(false)
-                        }, 10_000)
+                        const onConn = () => finish(true)
+                        this._discoveryTimer = setTimeout(() => finish(false), 10_000)
+                        this._cancelDiscovery = () => finish(false)
                         this.once('peer_added', onConn)
                     })
                 }
@@ -460,7 +476,7 @@ class P2PEngine extends EventEmitter {
             // ── Select best untried peer ──────────────────────────────────────
             const available = this.peers.filter(p => !attempted.has(p))
             if (available.length === 0) {
-                stream.destroy(new Error('All available peers failed'))
+                stream.destroy(lastFailedError || new Error('All available peers failed'))
                 return
             }
 
@@ -472,15 +488,24 @@ class P2PEngine extends EventEmitter {
 
             if (raceResult.success) return
 
+            // If RaceManager cancelled us (HTTP won) or another caller destroyed the
+            // stream, stop immediately — do not keep racing more peers.
+            if (stream.destroyed || stream.isGracefulCancel) return
+
+            if (raceResult.error) lastFailedError = raceResult.error
+
             // All top-3 failed; check if mid-transfer failure (can't retry)
             if (raceResult.midTransfer) {
                 // CRITICAL FIX: destroy() releases all internal buffers immediately.
                 // emit('error') without destroy() leaves the Readable alive indefinitely.
-                stream.destroy(raceResult.error)
+                if (!stream.destroyed) stream.destroy(raceResult.error)
                 return
             }
 
-            if (this.stopping || !this.swarm) return
+            if (this.stopping || !this.swarm) {
+                if (!stream.destroyed) stream.destroy(new Error('P2P Engine stopped'))
+                return
+            }
         }
 
         stream.destroy(new Error('Download failed after exhausted peer list'))
@@ -503,74 +528,195 @@ class P2PEngine extends EventEmitter {
         if (peers.length === 1) {
             // No actual race needed for a single peer
             const peer = peers[0]
-            if (peer.socket.destroyed) return { success: false }
+            if (peer.socket && peer.socket.destroyed) return { success: false }
             try {
                 await this._executeSingleRequest(peer, stream, hash, expectedSize, relPath, fileId, startOffset)
                 return { success: true }
             } catch (err) {
-                if (err.bytesReceived > 0) {
-                    const isMalicious = err.message.includes('security limit')
-                    this.penalizePeer(peer, isMalicious)
-                    return { success: false, midTransfer: true, error: err }
-                }
-                return { success: false }
-            }
-        }
-
-        // True race: wrap each peer in an AbortController
-        const controllers = peers.map(() => ({ aborted: false }))
-        let resolved = false
-
-        const attempt = (peer, ctrl) => new Promise((resolve, reject) => {
-            if (peer.socket.destroyed) { reject(new Error('Socket destroyed')); return }
-            this._executeSingleRequest(peer, stream, hash, expectedSize, relPath, fileId, startOffset, ctrl)
-                .then(() => {
-                    if (!resolved && !ctrl.aborted) { resolved = true; resolve({ success: true, peer }) }
-                })
-                .catch(err => {
-                    if (resolved) return
-                    reject(err)
-                })
-        })
-
-        try {
-            // Promise.any: resolves with first success, rejects only if ALL fail
-            const result = await Promise.any(peers.map((p, i) => attempt(p, controllers[i])))
-
-            // Abort losing peers to save bandwidth
-            peers.forEach((p, i) => {
-                if (p !== result.peer) {
-                    controllers[i].aborted = true
-                    for (const [rId, req] of Array.from(this.requests.entries())) {
-                        if (req.peer === p && req.stream === stream) {
-                            req.reject(new Error('Request cancelled (race finished)'))
-                            try {
-                                p.sendError(rId, 'Aborted')
-                            } catch (_) {}
-                        }
-                    }
-                }
-            })
-
-            return result
-        } catch (aggErr) {
-            // All failed — check if any was a mid-transfer failure
-            const errors = aggErr.errors || []
-            const midErr = errors.find(e => e && e.bytesReceived > 0)
-            if (midErr) {
-                // CRITICAL FIX: If the stream was cancelled by RaceManager because HTTP won
-                // the race, isGracefulCancel is set. We must NOT penalize the peer in that
-                // case — it was working fine but lost the race to a faster HTTP mirror.
+                // HTTP won and RaceManager destroyed our stream — do not punish the seeder.
                 if (stream.isGracefulCancel) {
                     return { success: false }
                 }
-                const failedPeer = peers[errors.indexOf(midErr)]
-                const isMalicious = midErr.message.includes('security limit')
-                if (failedPeer) this.penalizePeer(failedPeer, isMalicious)
-                return { success: false, midTransfer: true, error: midErr }
+                if ((err.transferredBytes ?? err.bytesReceived) > 0) {
+                    const isMalicious = !!(err.message && err.message.includes('security limit'))
+                    try { this.penalizePeer(peer, isMalicious) } catch (_) { /* ignore */ }
+                    return { success: false, midTransfer: true, error: err }
+                }
+                return { success: false, error: err }
             }
-            return { success: false }
         }
+
+        // True race. Each peer gets its own private stream so data from multiple
+        // racing peers can never interleave into one byte stream. The first peer
+        // that produces data wins; all others are aborted immediately.
+        const attempts = peers.map(peer => ({
+            peer,
+            ctrl: { aborted: false },
+            attemptStream: new PassThrough({ highWaterMark: 64 * 1024 }),
+            winner: false,
+            receivedData: false
+        }))
+
+        const cancelAttempt = (attempt, message) => {
+            if (attempt.ctrl.aborted) return
+            attempt.ctrl.aborted = true
+            for (const [rId, req] of Array.from(this.requests.entries())) {
+                if (req.peer === attempt.peer && (req.stream === attempt.attemptStream || req.stream === stream)) {
+                    req.reject(new Error(message))
+                    try {
+                        if (typeof attempt.peer.sendError === 'function' && !(attempt.peer.socket && attempt.peer.socket.destroyed)) {
+                            attempt.peer.sendError(rId, 'Aborted')
+                        }
+                    } catch (_) { /* ignore */ }
+                }
+            }
+            if (attempt.attemptStream && typeof attempt.attemptStream.destroy === 'function' && !attempt.attemptStream.destroyed) {
+                try { attempt.attemptStream.destroy() } catch (_) { /* ignore */ }
+            }
+        }
+
+        const relayData = (chunk) => {
+            if (stream.destroyed || typeof stream.push !== 'function') return
+            try { stream.push(chunk) } catch (_) { /* ignore */ }
+        }
+        const relayEnd = () => {
+            if (stream.destroyed || typeof stream.push !== 'function' || stream.readableEnded) return
+            try { stream.push(null) } catch (_) { /* ignore */ }
+        }
+        const relayError = (err) => {
+            if (typeof stream.destroy === 'function' && !stream.destroyed) {
+                try { stream.destroy(err) } catch (_) { /* ignore */ }
+            } else if (typeof stream.emit === 'function') {
+                try { stream.emit('error', err) } catch (_) { /* ignore */ }
+            }
+        }
+
+        return await new Promise(resolveRace => {
+            let resolved = false
+            let winner = null
+            let pending = attempts.length
+            let firstMidFailure = null
+            let lastAttemptError = null
+
+            const detachOuter = () => {
+                if (typeof stream.off === 'function') {
+                    stream.off('close', onOuterClosed)
+                    stream.off('error', onOuterClosed)
+                } else if (typeof stream.removeListener === 'function') {
+                    stream.removeListener('close', onOuterClosed)
+                    stream.removeListener('error', onOuterClosed)
+                }
+            }
+
+            const selectWinner = (attempt) => {
+                if (winner) return
+                winner = attempt
+                attempt.winner = true
+                for (const other of attempts) {
+                    if (other !== attempt) cancelAttempt(other, 'Request cancelled (race finished)')
+                }
+            }
+
+            const finish = (result, failedPeer = null) => {
+                if (resolved) return
+                resolved = true
+                detachOuter()
+                if (result.success) {
+                    const winnerAttempt = winner
+                    if (winnerAttempt) {
+                        for (const other of attempts) {
+                            if (other !== winnerAttempt) cancelAttempt(other, 'Request cancelled (race finished)')
+                        }
+                    }
+                }
+                if (failedPeer && result.midTransfer && !stream.isGracefulCancel) {
+                    const isMalicious = !!(result.error && result.error.message && result.error.message.includes('security limit'))
+                    try { this.penalizePeer(failedPeer, isMalicious) } catch (_) { /* ignore */ }
+                }
+                resolveRace(result)
+            }
+
+            const onOuterClosed = () => {
+                if (resolved) return
+                resolved = true
+                detachOuter()
+                for (const a of attempts) {
+                    a.winner = false
+                    cancelAttempt(a, 'Request cancelled (race finished)')
+                }
+                resolveRace({ success: false })
+            }
+
+            if (typeof stream.once === 'function') {
+                stream.once('close', onOuterClosed)
+                stream.once('error', onOuterClosed)
+            }
+
+            attempts.forEach(a => {
+                const { peer, attemptStream, ctrl } = a
+                if (peer.socket && peer.socket.destroyed) {
+                    pending--
+                    return
+                }
+
+                const onData = (chunk) => {
+                    if (resolved) return
+                    a.receivedData = true
+                    if (!winner) selectWinner(a)
+                    if (winner !== a) return
+                    relayData(chunk)
+                }
+                const onEnd = () => {
+                    if (resolved) return
+                    if (!winner) selectWinner(a)
+                    if (winner !== a) return
+                    relayEnd()
+                    finish({ success: true, peer })
+                }
+                attemptStream.on('data', onData)
+                attemptStream.once('end', onEnd)
+                // Errors are handled through _executeSingleRequest rejection.
+                attemptStream.on('error', () => { /* ignored */ })
+
+                this._executeSingleRequest(peer, attemptStream, hash, expectedSize, relPath, fileId, startOffset, ctrl)
+                    .then(() => {
+                        if (resolved || ctrl.aborted) return
+                        if (!winner) selectWinner(a)
+                        if (winner !== a) return
+                        if (!a.receivedData) {
+                            // Empty/mocked completion: release outer EOF and settle now.
+                            relayEnd()
+                            finish({ success: true, peer })
+                        }
+                        // If data was received, wait for the attempt stream 'end' event
+                        // (onEnd) before finishing so the outer stream gets every byte.
+                    })
+                    .catch((err) => {
+                        if (resolved || ctrl.aborted) return
+                        if (a.winner) {
+                            const mid = !!((err && (err.transferredBytes ?? err.bytesReceived)) > 0)
+                            finish({ success: false, midTransfer: mid, error: err }, peer)
+                            relayError(err)
+                            return
+                        }
+                        if (err && (err.transferredBytes ?? err.bytesReceived) > 0 && !firstMidFailure) {
+                            firstMidFailure = { err, peer }
+                        }
+                        if (err && !lastAttemptError) lastAttemptError = err
+                        pending--
+                        if (pending === 0 && !resolved) {
+                            if (firstMidFailure) {
+                                if (stream.isGracefulCancel) finish({ success: false })
+                                else finish({ success: false, midTransfer: true, error: firstMidFailure.err }, firstMidFailure.peer)
+                            } else {
+                                finish({ success: false, error: lastAttemptError || undefined })
+                            }
+                        }
+                    })
+            })
+
+            if (pending === 0 && !resolved) finish({ success: false })
+        })
     }
 
     /**
@@ -625,14 +771,14 @@ class P2PEngine extends EventEmitter {
             const onSocketError = (err) => {
                 const req = this.requests.get(reqId)
                 const error = new Error(`Peer socket closed/errored: ${err ? err.message : 'Unknown'}`)
-                if (req) Object.assign(error, { bytesReceived: req.bytesReceived })
+                if (req) Object.assign(error, { bytesReceived: req.bytesReceived, transferredBytes: req.transferredBytes })
                 customReject(error)
             }
 
             const onStreamAbort = () => {
                 const req = this.requests.get(reqId)
                 const error = new Error('P2P Request aborted (stream closed)')
-                if (req) Object.assign(error, { bytesReceived: req.bytesReceived })
+                if (req) Object.assign(error, { bytesReceived: req.bytesReceived, transferredBytes: req.transferredBytes })
                 try {
                     peer.sendError(reqId, 'Aborted')
                 } catch (_) {}
@@ -648,7 +794,12 @@ class P2PEngine extends EventEmitter {
             const timeoutId = setTimeout(() => {
                 const req = this.requests.get(reqId)
                 const err = new Error('P2P Timeout')
-                if (req) Object.assign(err, { bytesReceived: req.bytesReceived })
+                if (req) Object.assign(err, { bytesReceived: req.bytesReceived, transferredBytes: req.transferredBytes })
+                try {
+                    if (typeof peer.sendError === 'function' && !(peer.socket && peer.socket.destroyed)) {
+                        peer.sendError(reqId, 'Timeout')
+                    }
+                } catch (_) { /* ignore */ }
                 customReject(err)
             }, Config.PROTOCOL.TIMEOUT)
 
@@ -663,13 +814,16 @@ class P2PEngine extends EventEmitter {
                 stream, peer, expectedSize,
                 timestamp: Date.now(),
                 bytesReceived: startOffset,
+                transferredBytes: 0,
                 resolve: customResolve,
                 reject: customReject,
                 timeoutId   // ← stored so memory-manager can clear it
             })
 
             // ── Dispatch request ───────────────────────────────────────────
-            const useBatching = startOffset === 0 && peer.batchSupport && expectedSize > 0 && expectedSize < 1_048_576 && !relPath
+            const useBatching = startOffset === 0 && peer.batchSupport && expectedSize > 0 &&
+                expectedSize < 1_048_576 && !relPath && !fileId &&
+                typeof hash === 'string' && hash.length > 0
             if (useBatching) {
                 let batches = this.batchQueue.get(peer)
                 if (!batches) { batches = []; this.batchQueue.set(peer, batches) }
@@ -695,7 +849,14 @@ class P2PEngine extends EventEmitter {
         const req = this.requests.get(reqId)
         if (!req || req.peer !== senderPeer) return
 
+        if (req.stream && req.stream.destroyed) {
+            const err = Object.assign(new Error('P2P Request aborted (stream closed)'), { bytesReceived: req.bytesReceived, transferredBytes: req.transferredBytes })
+            req.reject(err)
+            return
+        }
+
         req.bytesReceived = (req.bytesReceived || 0) + data.length
+        req.transferredBytes = (req.transferredBytes || 0) + data.length
         senderPeer.downloadBytesActive = (senderPeer.downloadBytesActive || 0) + data.length
         this.bandwidth.totalDownloaded += data.length
 
@@ -711,7 +872,12 @@ class P2PEngine extends EventEmitter {
         const TOLERANCE = 1_048_576 // 1 MB
         if (req.expectedSize > 0 && req.bytesReceived > req.expectedSize + TOLERANCE) {
             if (isDev) console.error(`[P2PEngine] Peer ${req.peer.getIP()} sent too many bytes!`)
-            const err = Object.assign(new Error('File size exceeded security limit'), { bytesReceived: req.bytesReceived })
+            const err = Object.assign(new Error('File size exceeded security limit'), { bytesReceived: req.bytesReceived, transferredBytes: req.transferredBytes })
+            try {
+                if (typeof req.peer.sendError === 'function' && !(req.peer.socket && req.peer.socket.destroyed)) {
+                    req.peer.sendError(reqId, 'File size exceeded security limit')
+                }
+            } catch (_) { /* ignore */ }
             req.reject(err)
             return
         }
@@ -726,7 +892,7 @@ class P2PEngine extends EventEmitter {
         if (req.expectedSize > 0 && req.bytesReceived !== req.expectedSize) {
             const err = Object.assign(
                 new Error(`Incomplete transfer: got ${req.bytesReceived} of ${req.expectedSize}`),
-                { bytesReceived: req.bytesReceived }
+                { bytesReceived: req.bytesReceived, transferredBytes: req.transferredBytes }
             )
             req.reject(err)
             return
@@ -746,7 +912,7 @@ class P2PEngine extends EventEmitter {
         if (!req || req.peer !== senderPeer) return
         const err = Object.assign(
             new Error(`Peer error: ${messageBuffer.toString('utf-8')}`),
-            { bytesReceived: req.bytesReceived }
+            { bytesReceived: req.bytesReceived, transferredBytes: req.transferredBytes }
         )
         req.reject(err)
     }
@@ -760,7 +926,9 @@ class P2PEngine extends EventEmitter {
             const requests = this.batchQueue.get(peer)
             if (!requests || peer.socket.destroyed) { this.batchQueue.delete(peer); continue }
             // Filter out aborted requests before sending them
-            const activeRequests = requests.filter(r => this.requests.has(r.reqId))
+            const activeRequests = requests.filter(r =>
+                this.requests.has(r.reqId) && typeof r.hash === 'string' && r.hash.length > 0
+            )
             if (activeRequests.length === 0) { this.batchQueue.delete(peer); continue }
             let remaining = activeRequests
             while (remaining.length > 0) {

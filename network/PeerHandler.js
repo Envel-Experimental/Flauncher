@@ -21,6 +21,45 @@ const pendingHashes = new Map()
 let cachedDataDirReal = null
 let cachedCommonDirReal = null
 
+const PATH_BLACKLIST = new Set([
+    'config.json', 'distribution.json', 'peers.json', 'version_manifest_v2.json',
+    'launcher_accounts.json', 'launcher_profiles.json', 'usercache.json', 'options.txt'
+])
+const PATH_WHITELIST = new Set([
+    'assets', 'libraries', 'versions', 'common', 'icons', 'objects',
+    'mods', 'minecraft', 'shaderpacks', 'resourcepacks',
+    'scripts', 'kubejs', 'defaultconfigs', 'fancymenu_data'
+])
+const ALLOWED_ROOT_FILES = new Set(['pack.mcmeta', 'instance.cfg'])
+
+/**
+ * Applies the leaf policy (blocked names/extensions + top-level allowlist)
+ * to a path relative to one of the trusted roots. Case-insensitive because
+ * Windows paths and many mirrors do not preserve case, which otherwise lets
+ * `CONFIG.JSON` / `file.TXT` bypass the blacklist.
+ *
+ * @param {string} relativePath
+ * @returns {boolean}
+ */
+function isRelativeLeafAllowed(relativePath) {
+    const normalized = relativePath.replace(/\\/g, '/')
+    const parts = normalized.split('/')
+    const firstPart = (parts[0] || '').toLowerCase()
+    const fileName = (parts[parts.length - 1] || '').toLowerCase()
+
+    if (PATH_BLACKLIST.has(fileName)) return false
+    if (fileName.endsWith('.enc')) return false
+    if (fileName.endsWith('.dat') || fileName.endsWith('.log') || fileName.endsWith('.txt')) {
+        return false
+    }
+
+    if (parts.length === 1) {
+        return ALLOWED_ROOT_FILES.has(fileName)
+    }
+
+    return PATH_WHITELIST.has(firstPart)
+}
+
 class PeerHandler {
     /**
      * @param {any} socket 
@@ -655,16 +694,26 @@ class PeerHandler {
                 // Get File Size for Credits (using async fs.promises.stat to avoid blocking event loop)
                 const stat = await fs.promises.stat(foundPath)
                 if (this.socket.destroyed) return
-                const sizeMB = stat.size / 1024 / 1024
+
+                // Resuming must point inside the file, not at/past its end.
+                if (!Number.isInteger(startOffset) || startOffset < 0 || (startOffset > 0 && startOffset >= stat.size)) {
+                    this.sendError(reqId, 'Invalid Range')
+                    return
+                }
+
+                const remainingSizeMB = Math.max(0, (stat.size - startOffset) / 1024 / 1024)
                 const usageKey = this.getID()
+                let reservedMB = 0
 
                 // VULNERABILITY FIX 2: Race to Drain (Credit Reservation)
-                // Reserve credits *before* starting.
+                // Reserve credits *before* starting. A resumed request only sends
+                // the suffix, so reserve just the remaining bytes.
                 if (!isLocalUpload) {
-                    if (!this.engine.usageTracker.reserve(usageKey, sizeMB)) {
+                    if (!this.engine.usageTracker.reserve(usageKey, remainingSizeMB)) {
                         this.sendError(reqId, 'Quota Exceeded (Reservation Failed)')
                         return
                     }
+                    reservedMB = remainingSizeMB
                 }
 
                 const stream = fs.createReadStream(foundPath, { start: startOffset })
@@ -689,6 +738,12 @@ class PeerHandler {
                 /** @type {import('stream').Readable} */
                 let source = stream
 
+                // Performance Monitoring — declared before any stream error handler
+                // that may reference them.
+                const startTime = Date.now()
+                let totalBytesSent = 0
+                let errorOccurred = false
+
                 if (!isLocalUpload) {
                     // WAN: Pipe through Global Rate Limiter
                     // Limiter is a Transform stream
@@ -702,11 +757,6 @@ class PeerHandler {
 
                 const activeUpload = this.uploads.get(reqId)
                 if (activeUpload) activeUpload.source = source
-
-                // Performance Monitoring
-                const startTime = Date.now()
-                let totalBytesSent = 0
-                let errorOccurred = false
 
                 const onSocketClose = () => {
                     errorOccurred = true
@@ -729,6 +779,10 @@ class PeerHandler {
                 // Watchdog: Anti-Slowloris & Inactivity Protection
                 let lastActivity = Date.now()
                 const watchdogStart = Date.now()
+
+                // Track strikes per upload, not per peer, so concurrent uploads
+                // cannot reset or accumulate each other's slow-speed counters.
+                let watchdogStrikes = 0
 
                 // Track instantaneous speed
                 let lastIntervalBytes = 0
@@ -769,10 +823,10 @@ class PeerHandler {
                             this.currentUploadSpeed = currentSpeed // Expose for upload speed tracking
  
                              if (currentSpeed < 128000) { // < 125 KB/s
-                                this.watchdogStrikes = (this.watchdogStrikes || 0) + 1
-                                if (isDev) console.warn(`[P2PEngine] Peer ${remoteIP} slow (${currentSpeed.toFixed(0)} B/s). Strike ${this.watchdogStrikes}/3`)
+                                watchdogStrikes++
+                                if (isDev) console.warn(`[P2PEngine] Peer ${remoteIP} slow (${currentSpeed.toFixed(0)} B/s). Strike ${watchdogStrikes}/3`)
 
-                                if (this.watchdogStrikes >= 3) {
+                                if (watchdogStrikes >= 3) {
                                     // 3 strikes * 15s = 45s max patience for dead/slow peers
                                     errorOccurred = true
                                     if (isDev) console.error(`[P2PEngine] Disconnecting ${remoteIP} due to sustained slow speed.`)
@@ -780,9 +834,7 @@ class PeerHandler {
                                 }
                             } else {
                                 // Reset strikes if speed recovers
-                                if (this.watchdogStrikes > 0) {
-                                    this.watchdogStrikes = 0
-                                }
+                                watchdogStrikes = 0
                             }
                         }
                     }
@@ -825,13 +877,10 @@ class PeerHandler {
                     // Refund Logic
                     if (!isLocalUpload) {
                         const sentMB = totalBytesSent / (1024 * 1024)
-                        const unused = Math.max(0, sizeMB - sentMB)
+                        const unused = Math.max(0, reservedMB - sentMB)
 
                         if (unused > 0) {
-                            // Only refund if we started from 0 (otherwise calculating 'unused' is complex and minor)
-                            if (startOffset === 0) {
-                                this.engine.usageTracker.refund(usageKey, unused)
-                            }
+                            this.engine.usageTracker.refund(usageKey, unused)
                         }
                     }
                 }
@@ -1070,51 +1119,7 @@ class PeerHandler {
 
             // Use the valid relative path for whitelist checks
             const activeRel = isInData ? relData : relCommon
-            const normalizedRel = activeRel.replace(/\\/g, '/')
-            const parts = normalizedRel.split('/')
-            const firstPart = parts[0]
-            const fileName = parts[parts.length - 1]
-
-            // STRICT BLACKLIST (Files)
-            const blacklist = [
-                'config.json', 'distribution.json', 'peers.json', 'version_manifest_v2.json',
-                'launcher_accounts.json', 'launcher_profiles.json', 'usercache.json', 'options.txt'
-            ]
-            if (blacklist.includes(fileName)) return false
-
-            if (fileName.endsWith('.enc')) return false
-
-            // STRICT EXTENSION BLACKLIST
-            if (fileName.endsWith('.dat') || fileName.endsWith('.log') || fileName.endsWith('.txt')) {
-                return false
-            }
-
-            // STRICT WHITELIST
-            // assets - textures/sounds (heavy)
-            // libraries - game libs (code)
-            // versions - game core (code)
-            // mods - mods (code, heavy)
-            // common - shared files
-            // objects - hashed assets
-            // shaderpacks / resourcepacks - client aesthetics
-            // scripts / kubejs - custom scripting
-            // defaultconfigs - modpack defaults
-            const whitelist = [
-                'assets', 'libraries', 'versions', 'common', 'icons', 'objects',
-                'mods', 'minecraft', 'shaderpacks', 'resourcepacks',
-                'scripts', 'kubejs', 'defaultconfigs', 'fancymenu_data'
-            ]
-
-            const isWhitelisted = whitelist.includes(firstPart)
-
-            // Allow only strictly whitelisted Root Files
-            // e.g. pack.mcmeta, instance.cfg
-            if (parts.length === 1) {
-                const allowedRootFiles = ['pack.mcmeta', 'instance.cfg']
-                return allowedRootFiles.includes(fileName)
-            }
-
-            return isWhitelisted
+            return isRelativeLeafAllowed(activeRel)
         } catch (e) {
             console.error('[P2P Security] Path check failed:', e)
             return false
@@ -1155,7 +1160,11 @@ class PeerHandler {
             const relCommon = path.relative(commonDirTarget, realPath)
             const isInCommon = !relCommon.startsWith('..') && !path.isAbsolute(relCommon)
 
-            return isInData || isInCommon
+            if (!isInData && !isInCommon) return false
+
+            // Re-apply the leaf policy to the resolved target. A symlink inside a
+            // trusted root must not grant access to blacklisted files/extensions.
+            return isRelativeLeafAllowed(isInData ? relData : relCommon)
         } catch (e) {
             console.error('[P2P Security] RealPath check failed:', e)
             return false

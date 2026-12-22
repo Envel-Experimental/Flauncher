@@ -4,6 +4,7 @@ const { MojangIndexProcessor } = require('./MojangIndexProcessor');
 const { downloadQueue } = require('./DownloadEngine');
 const { LoggerUtil } = require('../util/LoggerUtil');
 const { validateLocalFile } = require('../common/FileUtils');
+const path = require('path');
 
 class FullRepair {
     static logger = LoggerUtil.getLogger('FullRepair');
@@ -82,7 +83,25 @@ class FullRepair {
                 .forEach(asset => assets.push(asset));
         }
 
-        this.assets = assets;
+        // Multiple asset ids share the same content hash/path (e.g. duplicate entries in an
+        // asset index). Downloading the same target twice races two writers on one file.
+        const seen = new Set();
+        const deduped = [];
+        for (const asset of assets) {
+            if (!asset) continue;
+            const resolved = typeof asset.path === 'string' && asset.path.length > 0 ? path.resolve(asset.path) : null;
+            const key = resolved
+                ? (process.platform === 'win32' ? resolved.toLowerCase() : resolved)
+                : `id:${asset.id}:${asset.hash}`;
+            if (seen.has(key)) {
+                FullRepair.logger.debug(`Skipping duplicate asset ${asset.id} (same target as an earlier asset)`);
+                continue;
+            }
+            seen.add(key);
+            deduped.push(asset);
+        }
+
+        this.assets = deduped;
         return this.assets.length;
     }
 

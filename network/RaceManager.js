@@ -258,6 +258,10 @@ class RaceManager {
                 // Timeout P2P strictly to avoid waiting too long if HTTP is also slow/failing
                 const timeout = setTimeout(() => {
                     cleanup()
+                    // Stop the orphaned P2P transfer so it does not hold requests/sockets open.
+                    if (globalP2PStream && !globalP2PStream.destroyed && typeof globalP2PStream.destroy === 'function') {
+                        globalP2PStream.destroy(new Error('Global P2P Timeout'))
+                    }
                     if (isDev && P2PEngine.peers.length > 0 && hash) {
                         console.log(`[RaceManager] Global P2P Task Timed Out (Soft) for ${hash.substring(0, 8)}`)
                     }
@@ -301,7 +305,7 @@ class RaceManager {
                 this.logSuccess(hash)
                 this.p2pConsecutiveWins++
                 if (this.p2pConsecutiveWins >= 10) { NodeAdapter.boostWeight(); this.p2pConsecutiveWins = 0 }
-                return this._createVerifiedStream(winner.result, algo, hash, startOffset ? prefixHash : null)
+                return this._createVerifiedStream(winner.result, algo, hash, startOffset ? prefixHash : null, startOffset)
             } else {
                 httpWon = true
                 if (globalP2PStream) {
@@ -353,7 +357,7 @@ class RaceManager {
     /**
      * Helper to create a verified response stream.
      */
-    _createVerifiedStream(sourceStream, algo, hash, prefixHash = null) {
+    _createVerifiedStream(sourceStream, algo, hash, prefixHash = null, startOffset = 0) {
         const verifier = new HashVerifierStream(algo, hash)
         // The peer sends only the suffix; verify it against the entire file.
         if (prefixHash) verifier.hasher = prefixHash
@@ -380,6 +384,11 @@ class RaceManager {
         const cleanupDownload = () => {
             if (cleanupDone) return;
             cleanupDone = true;
+            // If the verifier is torn down early (stall, abort, HTTP fallback),
+            // propagate cancellation to the underlying P2P stream as well.
+            if (sourceStream && !sourceStream.destroyed && !sourceStream.readableEnded && typeof sourceStream.destroy === 'function') {
+                try { sourceStream.destroy() } catch (e) { /* ignore */ }
+            }
             TrafficState.decrementDownloads()
 
             if (!TrafficState.isBusy()) {
@@ -401,6 +410,7 @@ class RaceManager {
         return {
             ok: true,
             status: 200,
+            startOffset: startOffset || 0,
             p2pStream: verifier // Node Readable Stream
         }
     }

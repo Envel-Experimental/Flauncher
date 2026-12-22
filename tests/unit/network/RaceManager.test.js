@@ -137,9 +137,68 @@ describe('RaceManager - High Fidelity Tests', () => {
         P2PEngine.requestFile.mockReturnValue(new PassThrough().end('def'))
         const res = await RaceManager.handle(req, crypto.createHash('sha1').update('abc'))
         expect(P2PEngine.requestFile.mock.calls[0][4]).toBe(3)
+        expect(res.startOffset).toBe(3)
         let data = ''
         for await (const chunk of res.p2pStream) data += chunk
         expect(data).toBe('def')
+    })
+
+    test('P2P response reports startOffset=0 when requested offset is at or past expected size', async () => {
+        jest.useRealTimers()
+        const crypto = require('crypto')
+        const hash = crypto.createHash('sha1').update('abcdef').digest('hex')
+        const req = new Request('https://files.com/file', { headers: {
+            'X-File-Hash': hash, 'X-Start-Offset': '6', 'X-Expected-Size': '6'
+        } })
+        ConfigManager.getP2POnlyMode.mockReturnValue(true)
+        P2PEngine.requestFile.mockReturnValue(new PassThrough().end('abcdef'))
+
+        const res = await RaceManager.handle(req, crypto.createHash('sha1').update('abcdef'))
+
+        expect(P2PEngine.requestFile.mock.calls[0][4]).toBe(0)
+        expect(res.startOffset).toBe(0)
+        for await (const chunk of res.p2pStream) { /* drain */ }
+    })
+
+    test('Global P2P timeout destroys the orphaned source stream', async () => {
+        const hash = 'a'.repeat(40)
+        const req = new Request('https://files.com/file', { headers: {
+            'X-File-Hash': hash, 'X-Expected-Size': '6'
+        } })
+        ConfigManager.getP2POnlyMode.mockReturnValue(true)
+        const source = new PassThrough()
+        P2PEngine.requestFile.mockReturnValue(source)
+
+        const resultPromise = RaceManager.handle(req)
+        await Promise.resolve()
+        await Promise.resolve()
+        jest.advanceTimersByTime(60000)
+
+        await expect(resultPromise).rejects.toThrow(/Global P2P Timeout/)
+        expect(source.destroyed).toBe(true)
+    })
+
+    test('Destroying the verifier early cancels the underlying P2P source', async () => {
+        const crypto = require('crypto')
+        const hash = crypto.createHash('sha1').update('abcdef').digest('hex')
+        const req = new Request('https://files.com/file', { headers: {
+            'X-File-Hash': hash, 'X-Expected-Size': '6'
+        } })
+        ConfigManager.getP2POnlyMode.mockReturnValue(true)
+        const source = new PassThrough()
+        P2PEngine.requestFile.mockReturnValue(source)
+
+        const resultPromise = RaceManager.handle(req)
+        await Promise.resolve()
+        source.push('abc')
+        source.emit('readable')
+        const res = await resultPromise
+
+        const closed = new Promise(resolve => res.p2pStream.once('close', resolve))
+        res.p2pStream.destroy()
+        await closed
+
+        expect(source.destroyed).toBe(true)
     })
 
     describe('Racing Logic (The Heart)', () => {

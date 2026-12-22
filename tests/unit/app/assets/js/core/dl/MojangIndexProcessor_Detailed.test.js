@@ -195,6 +195,25 @@ describe('MojangIndexProcessor Detailed Tests', () => {
         expect(assets.find(a => a.id === 'minecraft/lang/fr_fr.json')).toBeUndefined()
     })
 
+    test('validateAssets should deduplicate entries that share one object hash and path', async () => {
+        const sharedHash = 'a'.repeat(40)
+        const assetIndex = {
+            objects: {
+                'minecraft/sounds/a.ogg': { hash: sharedHash, size: 5 },
+                'minecraft/sounds/b.ogg': { hash: sharedHash, size: 5 },
+                'minecraft/textures/c.png': { hash: 'b'.repeat(40), size: 7 }
+            }
+        }
+        FileUtils.validateLocalFile.mockResolvedValue(false)
+
+        const processor = new MojangIndexProcessor(commonDir, version)
+        const assets = await processor.validateAssets(assetIndex)
+
+        expect(assets).toHaveLength(2)
+        const paths = assets.map(a => path.resolve(a.path))
+        expect(new Set(paths).size).toBe(2)
+    })
+
     test('loadContentWithRemoteFallback should replace URLs for mirrors', async () => {
         MirrorManager.getSortedMirrors.mockReturnValue([
             { assets: 'http://mirror.assets' }

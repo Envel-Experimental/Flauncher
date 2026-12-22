@@ -79,9 +79,10 @@ describe('FullRepair', () => {
         const onProgress = jest.fn()
         const count = await fr.verifyFiles(onProgress)
         
-        expect(count).toBe(2)
+        // Both mocked processors return the same asset/path; duplicates are collapsed.
+        expect(count).toBe(1)
         expect(onProgress).toHaveBeenCalled()
-        expect(fr.assets.length).toBe(2)
+        expect(fr.assets.length).toBe(1)
     })
 
     it('should download files correctly', async () => {

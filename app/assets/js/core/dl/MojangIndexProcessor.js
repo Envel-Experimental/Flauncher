@@ -312,7 +312,14 @@ class MojangIndexProcessor extends IndexProcessor {
         });
 
         const results = await Promise.all(tasks);
-        return results.filter(Boolean);
+        // Several asset ids can map to the same object hash/path; download each path once.
+        const seenPaths = new Set();
+        return results.filter(Boolean).filter(asset => {
+            const key = process.platform === 'win32' ? path.resolve(asset.path).toLowerCase() : path.resolve(asset.path);
+            if (seenPaths.has(key)) return false;
+            seenPaths.add(key);
+            return true;
+        });
     }
 
     async validateLibraries(versionJson) {
