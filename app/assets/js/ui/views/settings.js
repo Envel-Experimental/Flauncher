@@ -13,6 +13,14 @@ const { MSFT_OPCODE, MSFT_REPLY_TYPE, MSFT_ERROR } = require('@core/ipcconstants
 var { ensureJavaDirIsRoot } = require('@core/java/JavaUtils')
 
 const { applySelectedAccount, bindAccountSelector } = require('../util/accountSelection')
+const {
+    calculateRangeSliderMeta,
+    snapSliderValue,
+    sliderValueToRamString,
+    ramStringToSliderValue
+} = require('../util/ramSlider')
+
+export { calculateRangeSliderMeta }
 
 export const settingsState = {
     invalid: new Set()
@@ -202,13 +210,7 @@ async function initSettingsValues() {
                 if (v.classList.contains('rangeSlider')) {
                     // Special Conditions
                     if (cVal === 'MinRAM' || cVal === 'MaxRAM') {
-                        let val = gFn.apply(null, gFnOpts)
-                        if (val.endsWith('M')) {
-                            val = Number(val.substring(0, val.length - 1)) / 1024
-                        } else {
-                            val = Number.parseFloat(val)
-                        }
-
+                        const val = ramStringToSliderValue(gFn.apply(null, gFnOpts))
                         v.setAttribute('value', val)
                     } else if (cVal === 'P2PUploadLimit') {
                         const val = gFn.apply(null, gFnOpts)
@@ -759,11 +761,9 @@ async function saveSettingsValues() {
                         // Slider values are computed from percentage math and can
                         // carry float noise (e.g. 3.9999999999999996). Round to
                         // whole MB so the JVM never receives -Xmx4095.99...M.
-                        const val = Number(v.getAttribute('value'))
-                        if (!Number.isFinite(val) || val <= 0) return
-                        const mb = Math.round(val * 1024)
-                        if (mb <= 0) return
-                        sFnOpts.push(mb + 'M')
+                        const ramValue = sliderValueToRamString(v.getAttribute('value'))
+                        if (!ramValue) return
+                        sFnOpts.push(ramValue)
                         sFn.apply(null, sFnOpts)
                     } else {
                         sFnOpts.push(v.getAttribute('value'))
@@ -2094,22 +2094,7 @@ settingsMaxRAMRange.onchange = (e) => {
     settingsMaxRAMLabel.innerHTML = sMaxV.toFixed(1) + 'G'
 }
 
-/**
- * Calculate common values for a ranged slider.
- *
- * @param {Element} v The range slider to calculate against.
- * @returns {Object} An object with meta values for the provided ranged slider.
- */
-export function calculateRangeSliderMeta(v) {
-    const val = {
-        max: Number(v.getAttribute('max')),
-        min: Number(v.getAttribute('min')),
-        step: Number(v.getAttribute('step')),
-    }
-    val.ticks = (val.max - val.min) / val.step
-    val.inc = 100 / val.ticks
-    return val
-}
+
 
 /**
  * Binds functionality to the ranged sliders. They're more than
@@ -2154,7 +2139,7 @@ export function bindRangeSlider() {
                     if (Math.abs(perc - notch) < sliderMeta.inc / 2) {
                         const rawValue = sliderMeta.min + (sliderMeta.step * (notch / sliderMeta.inc))
                         // Snap away floating-point residue from the percentage math.
-                        const snappedValue = Math.round(rawValue / sliderMeta.step) * sliderMeta.step
+                        const snappedValue = snapSliderValue(sliderMeta, rawValue)
                         updateRangedSlider(v, snappedValue, notch)
                     }
                 }
