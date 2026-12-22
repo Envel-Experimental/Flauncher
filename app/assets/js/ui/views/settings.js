@@ -756,14 +756,14 @@ async function saveSettingsValues() {
                 if (v.classList.contains('rangeSlider')) {
                     // Special Conditions
                     if (cVal === 'MinRAM' || cVal === 'MaxRAM') {
-                        let val = Number(v.getAttribute('value'))
-                        if (val % 1 > 0) {
-                            val = val * 1024 + 'M'
-                        } else {
-                            val = val + 'G'
-                        }
-
-                        sFnOpts.push(val)
+                        // Slider values are computed from percentage math and can
+                        // carry float noise (e.g. 3.9999999999999996). Round to
+                        // whole MB so the JVM never receives -Xmx4095.99...M.
+                        const val = Number(v.getAttribute('value'))
+                        if (!Number.isFinite(val) || val <= 0) return
+                        const mb = Math.round(val * 1024)
+                        if (mb <= 0) return
+                        sFnOpts.push(mb + 'M')
                         sFn.apply(null, sFnOpts)
                     } else {
                         sFnOpts.push(v.getAttribute('value'))
@@ -1109,9 +1109,12 @@ export const msftLogoutLogger = LoggerUtil.getLogger('Microsoft Logout')
 // Bind the add mojang account button.
 document.getElementById('settingsAddMojangAccount').onclick = (e) => {
     switchView(getCurrentView(), VIEWS.login, 500, 500, () => {
-        loginViewOnCancel = VIEWS.settings
-        loginViewOnSuccess = VIEWS.settings
-        loginCancelEnabled(true)
+        // Assign through window: these are renderer globals consumed by LoginScreen,
+        // and a bare assignment would throw in the bundled (strict mode) module.
+        window.loginViewOnCancel = VIEWS.settings
+        window.loginViewOnSuccess = VIEWS.settings
+        window.loginViewCancelHandler = null
+        window.loginCancelEnabled(true)
     })
 }
 
@@ -1296,7 +1299,9 @@ export function processLogOut(val, isLastAccount) {
             if (isLastAccount) {
                 loginOptionsCancelEnabled(false)
                 window.loginViewOnSuccess = VIEWS.settings
-                window.loginViewOnCancel = VIEWS.login
+                window.loginViewOnCancel = VIEWS.settings
+                window.loginViewCancelHandler = null
+                window.loginCancelEnabled(true)
                 switchView(getCurrentView(), VIEWS.login)
             }
         })
@@ -1351,7 +1356,9 @@ ipcRenderer.on(MSFT_OPCODE.REPLY_LOGOUT, (_, ...arguments_) => {
                 if (isLastAccount) {
                     loginOptionsCancelEnabled(false)
                     window.loginViewOnSuccess = VIEWS.settings
-                    window.loginViewOnCancel = VIEWS.login
+                    window.loginViewOnCancel = VIEWS.settings
+                    window.loginViewCancelHandler = null
+                    window.loginCancelEnabled(true)
                     switchView(getCurrentView(), VIEWS.login)
                 }
                 if (msAccDomElementCache) {
@@ -2145,7 +2152,10 @@ export function bindRangeSlider() {
 
                     // If we're close to that notch, stick to it.
                     if (Math.abs(perc - notch) < sliderMeta.inc / 2) {
-                        updateRangedSlider(v, sliderMeta.min + (sliderMeta.step * (notch / sliderMeta.inc)), notch)
+                        const rawValue = sliderMeta.min + (sliderMeta.step * (notch / sliderMeta.inc))
+                        // Snap away floating-point residue from the percentage math.
+                        const snappedValue = Math.round(rawValue / sliderMeta.step) * sliderMeta.step
+                        updateRangedSlider(v, snappedValue, notch)
                     }
                 }
             }

@@ -370,6 +370,17 @@ exports.load = async function () {
         }
 
         config = validateKeySet(DEFAULT_CONFIG, config)
+
+        // Repair RAM values saved by older slider code, which could produce
+        // non-integer MB strings like "4095.9999999999995M". JVM rejects those.
+        normalizeJavaConfigRam(config.javaConfig)
+
+        // Collapse accounts stored twice under dashed and dashless uuid keys.
+        if (config.authenticationDatabase && Object.keys(config.authenticationDatabase).length > 0) {
+            const deduped = exports.dedupeAuthDatabase(config.authenticationDatabase, config.selectedAccount)
+            config.authenticationDatabase = deduped.database
+            config.selectedAccount = deduped.selectedAccount
+        }
         if (process.platform === 'darwin' && process.arch === 'arm64') {
             if (config.settings?.game && config.settings.game.macOSCompatibility === undefined) {
                 config.settings.game.macOSCompatibility = true
@@ -443,6 +454,51 @@ exports.save = async function () {
     }
 }
 
+/**
+ * Normalize a RAM setting to a JVM-safe integer string.
+ *
+ * Accepts values like "3G", "3584M", "4095.9999999999995M" and rounds to
+ * whole megabytes, returning "4G" when the result is a whole number of GB.
+ * Unknown or invalid values are returned unchanged so existing callers keep
+ * their previous error handling.
+ *
+ * @param {string} value
+ * @returns {string}
+ */
+function normalizeRamValue(value) {
+    if (typeof value !== 'string') return value
+    const match = value.trim().match(/^(\d+(?:\.\d+)?)\s*([gm])$/i)
+    if (!match) return value
+    const amount = Number(match[1])
+    if (!Number.isFinite(amount) || amount <= 0) return value
+    const mb = Math.round(amount * (match[2].toLowerCase() === 'g' ? 1024 : 1))
+    if (mb <= 0) return value
+    return mb % 1024 === 0 ? `${mb / 1024}G` : `${mb}M`
+}
+
+exports.normalizeRamValue = normalizeRamValue
+
+function normalizeJavaConfigRam(javaConfig) {
+    if (!javaConfig || typeof javaConfig !== 'object') return
+    if (typeof javaConfig.minRAM === 'string') {
+        javaConfig.minRAM = normalizeRamValue(javaConfig.minRAM)
+    }
+    if (typeof javaConfig.maxRAM === 'string') {
+        javaConfig.maxRAM = normalizeRamValue(javaConfig.maxRAM)
+    }
+    for (const key of Object.keys(javaConfig)) {
+        const entry = javaConfig[key]
+        if (entry && typeof entry === 'object' && !Array.isArray(entry)) {
+            if (typeof entry.minRAM === 'string') {
+                entry.minRAM = normalizeRamValue(entry.minRAM)
+            }
+            if (typeof entry.maxRAM === 'string') {
+                entry.maxRAM = normalizeRamValue(entry.maxRAM)
+            }
+        }
+    }
+}
+
 function validateKeySet(srcObj, destObj) {
     if (srcObj == null) srcObj = {}
     const keys = Object.keys(srcObj)
@@ -469,6 +525,68 @@ exports.getSelectedAccount = () => {
     return selected ? config?.authenticationDatabase?.[selected] || null : null
 }
 exports.getAuthAccount = (uuid) => config?.authenticationDatabase?.[uuid] || null
+
+/**
+ * Normalized account identity. Offline accounts store a dashless MD5 hex uuid while
+ * Microsoft accounts store the dashed Minecraft profile id, so the same account can
+ * exist under two different keys and render as two identical list entries.
+ *
+ * @param {string} uuid
+ * @returns {string|null}
+ */
+function uuidIdentity(uuid) {
+    const hex = String(uuid || '').toLowerCase().replace(/-/g, '')
+    return /^[0-9a-f]{32}$/.test(hex) ? hex : null
+}
+
+/**
+ * Collapse auth database entries that point at the same account.
+ *
+ * @param {Object.<string, AuthAccount>} database
+ * @param {string|null|undefined} selectedAccount
+ * @returns {{database: Object.<string, AuthAccount>, selectedAccount: string|null}}
+ */
+exports.dedupeAuthDatabase = function (database, selectedAccount) {
+    if (!database || typeof database !== 'object' || Array.isArray(database)) {
+        return { database: {}, selectedAccount: selectedAccount || null }
+    }
+
+    const keptKeyByIdentity = new Map()
+    /** @type {Object.<string, AuthAccount>} */
+    const deduped = {}
+
+    for (const key of Object.keys(database)) {
+        const acc = database[key]
+        if (!acc || typeof acc !== 'object') continue
+
+        const identity = uuidIdentity(acc.uuid) || uuidIdentity(key)
+        if (!identity) {
+            deduped[key] = acc
+            continue
+        }
+
+        const existingKey = keptKeyByIdentity.get(identity)
+        if (existingKey === undefined) {
+            keptKeyByIdentity.set(identity, key)
+            deduped[key] = acc
+            continue
+        }
+
+        // Same account already stored: keep the selected entry, otherwise the first one.
+        if (key === selectedAccount && existingKey !== selectedAccount) {
+            delete deduped[existingKey]
+            deduped[key] = acc
+            keptKeyByIdentity.set(identity, key)
+        }
+    }
+
+    let selected = selectedAccount || null
+    if (!selected || !deduped[selected]) {
+        selected = Object.keys(deduped)[0] || null
+    }
+
+    return { database: deduped, selectedAccount: selected }
+}
 
 exports.removeAuthAccount = (uuid) => {
     if (!config || !config.authenticationDatabase) return
@@ -536,14 +654,16 @@ exports.getJavaConfig = () => config?.javaConfig || DEFAULT_CONFIG.javaConfig
 
 exports.getMinRAM = (id, def = false) => {
     const cfg = config?.javaConfig?.[id]
-    if (cfg && cfg.minRAM) return !def ? cfg.minRAM : DEFAULT_CONFIG.javaConfig.minRAM
-    return (!def ? config?.javaConfig?.minRAM : DEFAULT_CONFIG.javaConfig.minRAM) || DEFAULT_CONFIG.javaConfig.minRAM
+    const val = cfg && cfg.minRAM ? (!def ? cfg.minRAM : DEFAULT_CONFIG.javaConfig.minRAM)
+        : ((!def ? config?.javaConfig?.minRAM : DEFAULT_CONFIG.javaConfig.minRAM) || DEFAULT_CONFIG.javaConfig.minRAM)
+    return normalizeRamValue(val)
 }
 
 exports.getMaxRAM = (id, def = false) => {
     const cfg = config?.javaConfig?.[id]
-    if (cfg && cfg.maxRAM) return !def ? cfg.maxRAM : DEFAULT_CONFIG.javaConfig.maxRAM
-    return (!def ? config?.javaConfig?.maxRAM : DEFAULT_CONFIG.javaConfig.maxRAM) || DEFAULT_CONFIG.javaConfig.maxRAM
+    const val = cfg && cfg.maxRAM ? (!def ? cfg.maxRAM : DEFAULT_CONFIG.javaConfig.maxRAM)
+        : ((!def ? config?.javaConfig?.maxRAM : DEFAULT_CONFIG.javaConfig.maxRAM) || DEFAULT_CONFIG.javaConfig.maxRAM)
+    return normalizeRamValue(val)
 }
 
 exports.getJVMOptions = (id, def = false) => {
@@ -711,20 +831,22 @@ exports.ensureJavaConfig = (id, opts, ram) => {
 exports.setMinRAM = (id, val) => {
     if (!config) return
     if (!config.javaConfig) config.javaConfig = JSON.parse(JSON.stringify(DEFAULT_CONFIG.javaConfig))
+    const normalized = normalizeRamValue(val)
     if (config.javaConfig[id]) {
-        config.javaConfig[id].minRAM = val
+        config.javaConfig[id].minRAM = normalized
     } else {
-        config.javaConfig.minRAM = val
+        config.javaConfig.minRAM = normalized
     }
 }
 
 exports.setMaxRAM = (id, val) => {
     if (!config) return
     if (!config.javaConfig) config.javaConfig = JSON.parse(JSON.stringify(DEFAULT_CONFIG.javaConfig))
+    const normalized = normalizeRamValue(val)
     if (config.javaConfig[id]) {
-        config.javaConfig[id].maxRAM = val
+        config.javaConfig[id].maxRAM = normalized
     } else {
-        config.javaConfig.maxRAM = val
+        config.javaConfig.maxRAM = normalized
     }
 }
 

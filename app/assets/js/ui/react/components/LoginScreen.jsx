@@ -1,6 +1,7 @@
 import React, { useState, useEffect } from 'react';
 import { createPortal } from 'react-dom';
 import { UserPlus, ArrowLeft, ChevronDown } from 'lucide-react';
+import { resolveLoginTarget, hideLoginOverlay } from './loginNavigation';
 
 const LoginScreen = () => {
   const [username, setUsername] = useState('');
@@ -9,20 +10,63 @@ const LoginScreen = () => {
   const [servers, setServers] = useState([]);
   const [selectedServer, setSelectedServer] = useState('');
   const [step, setStep] = useState(1);
+  const [cancelAllowed, setCancelAllowed] = useState(() => window.loginCancelAllowed !== false);
+  const [reauthHint, setReauthHint] = useState(() => window.loginReauthHint || '');
 
   const hasNoAccounts = window.ConfigManager && typeof window.ConfigManager.getAuthAccounts === 'function'
     ? Object.keys(window.ConfigManager.getAuthAccounts() || {}).length === 0
     : true;
 
+  const currentView = () => (typeof window.getCurrentView === 'function' ? window.getCurrentView() : null);
+
+  /**
+   * Resolve where the back button leads. Falls back to Settings when the configured
+   * target is the login view itself, which used to make "back" a silent no-op and
+   * trapped the user inside the modal.
+   */
+  const resolveCancelTarget = () => resolveLoginTarget(window.loginViewOnCancel, {
+    currentView: currentView(),
+    loginView: window.VIEWS && window.VIEWS.login,
+    fallbackView: window.VIEWS && window.VIEWS.settings
+  });
+
+  const resolveSuccessTarget = () => resolveLoginTarget(window.loginViewOnSuccess, {
+    currentView: currentView(),
+    loginView: window.VIEWS && window.VIEWS.login,
+    fallbackView: window.VIEWS && window.VIEWS.landing
+  });
+
+  // Cancelling is only forbidden during a genuine first run, where there is no
+  // account yet. Once an account exists the modal must always be escapable,
+  // otherwise a stale cancel flag left over from onboarding traps the user.
+  const canCancel = (cancelAllowed || !hasNoAccounts) && !!resolveCancelTarget();
+
+  /**
+   * Leave the modal: hide the overlay first, then switch the view only when the
+   * destination really differs. Relying on switchView alone meant that a same-view
+   * target (Settings → login → Settings) did nothing and the overlay stayed on top.
+   */
+  const navigateAway = (target) => {
+    window.loginReauthHint = null;
+    setReauthHint('');
+    hideLoginOverlay(document);
+
+    const current = currentView();
+    if (target && current !== target && typeof window.switchView === 'function') {
+      window.switchView(current, target);
+    }
+  };
+
   // Expose function for UI binder cancel button logic
   useEffect(() => {
     window.loginCancelEnabled = (enabled) => {
-      // We can use this to disable the cancel button if needed, 
-      // but in React we just handle it via the cancel button directly.
+      window.loginCancelAllowed = enabled !== false;
+      setCancelAllowed(window.loginCancelAllowed);
     };
 
     window.loginOptionsCancelEnabled = (enabled) => {
-      // Compatibility no-op
+      window.loginCancelAllowed = enabled !== false;
+      setCancelAllowed(window.loginCancelAllowed);
     };
 
     // Hide video controls only while login screen container is visible
@@ -37,6 +81,8 @@ const LoginScreen = () => {
           setUsername('');
           setError('');
           setStep(1);
+          setCancelAllowed(window.loginCancelAllowed !== false);
+          setReauthHint(window.loginReauthHint || '');
         } else {
           if (videoControls) videoControls.style.display = '';
         }
@@ -124,19 +170,24 @@ const LoginScreen = () => {
 
       await window.ConfigManager.save();
 
-      // Notify React UI components about the new account
-      const authUser = window.ConfigManager.getSelectedAccount();
-      window.dispatchEvent(new CustomEvent('account-changed', { detail: authUser }));
+      // Post-login notifications must never block navigation: the account is
+      // already persisted at this point, so a failure here would otherwise
+      // leave the user stuck on a modal for an account that exists.
+      try {
+        const authUser = typeof window.ConfigManager.getSelectedAccount === 'function'
+          ? window.ConfigManager.getSelectedAccount()
+          : null;
+        window.dispatchEvent(new CustomEvent('account-changed', { detail: authUser }));
 
-      // Update vanilla JS UI variables if needed
-      if (typeof window.prepareSettings === 'function') {
-        window.prepareSettings();
+        if (typeof window.prepareSettings === 'function') {
+          window.prepareSettings();
+        }
+      } catch (notifyErr) {
+        console.error('Failed to notify UI about the new account:', notifyErr);
       }
 
       // Navigate to success view
-      if (window.loginViewOnSuccess) {
-        window.switchView(window.getCurrentView(), window.loginViewOnSuccess);
-      }
+      navigateAway(resolveSuccessTarget());
     } catch (err) {
       console.error('Error adding offline account:', err);
       setError('Ошибка при добавлении аккаунта. Попробуйте еще раз.');
@@ -149,12 +200,23 @@ const LoginScreen = () => {
   const handleCancel = () => {
     if (window.loginViewCancelHandler) {
       window.loginViewCancelHandler();
-    } else if (window.loginViewOnCancel) {
-      window.switchView(window.getCurrentView(), window.loginViewOnCancel);
-    } else {
-      window.switchView(window.getCurrentView(), window.VIEWS.settings);
+      return;
     }
+    navigateAway(resolveCancelTarget());
   };
+
+  // Escape mirrors the back button, so the modal can never trap the user.
+  useEffect(() => {
+    if (!canCancel) return undefined;
+    const onKeyDown = (e) => {
+      if (e.key === 'Escape' && !isLoading) {
+        e.stopPropagation();
+        handleCancel();
+      }
+    };
+    document.addEventListener('keydown', onKeyDown);
+    return () => document.removeEventListener('keydown', onKeyDown);
+  }, [canCancel, isLoading]);
 
   const portalTarget = document.getElementById('loginContainer');
   if (!portalTarget) return null;
@@ -266,6 +328,11 @@ const LoginScreen = () => {
 
 
         <div className="disclaimer-text" style={{ fontSize: '11px', textAlign: 'center', lineHeight: '1.4' }}>
+          {reauthHint && (
+            <div style={{ marginBottom: '10px', fontSize: '12px', lineHeight: '1.5', opacity: 0.85 }}>
+              {reauthHint}
+            </div>
+          )}
           {window.Lang?.queryEJS('login.loginPasswordDisclaimer1') || ''}
           <br /><br />
           {window.Lang?.queryEJS('login.loginPasswordDisclaimer2') || ''}
@@ -278,7 +345,7 @@ const LoginScreen = () => {
         )}
 
         <div style={{ display: 'flex', gap: '10px', marginTop: '10px' }}>
-          {!hasNoAccounts && (
+          {canCancel && (
             <button
               type="button"
               className="icon-button"

@@ -314,6 +314,7 @@ export async function finishOnboarding() {
     } else {
         console.log('[UIBinder] No logged in accounts. Jumping directly to nickname login.')
         loginCancelEnabled(false)
+        window.loginCancelAllowed = false
         window.loginViewOnSuccess = VIEWS.landing
         window.loginViewOnCancel = VIEWS.login
         
@@ -604,38 +605,33 @@ async function validateSelectedAccount() {
 
                     const isMicrosoft = selectedAcc.type === 'microsoft'
 
-                    if (isMicrosoft) {
-                        // Empty for now
-                    } else {
+                    if (!isMicrosoft) {
                         // Mojang
                         // For convenience, pre-populate the username of the account.
-                        document.getElementById('loginUsername').value = selectedAcc.username
-                        validateEmail(selectedAcc.username)
-                    }
-
-                    window.loginViewOnSuccess = getCurrentView()
-                    window.loginViewOnCancel = VIEWS.login
-
-                    if (accLen > 0) {
-                        window.loginViewOnCancel = getCurrentView()
-                        window.loginViewCancelHandler = async () => {
-                            if (isMicrosoft) {
-                                ConfigManager.addMicrosoftAuthAccount(
-                                    selectedAcc.uuid,
-                                    selectedAcc.accessToken,
-                                    selectedAcc.username,
-                                    selectedAcc.expiresAt,
-                                    selectedAcc.microsoft.access_token,
-                                    selectedAcc.microsoft.refresh_token,
-                                    selectedAcc.microsoft.expires_at
-                                )
-                            } else {
-                                ConfigManager.addMojangAuthAccount(selectedAcc.uuid, selectedAcc.accessToken, selectedAcc.username, selectedAcc.displayName)
-                            }
-                            await ConfigManager.save()
-                            validateSelectedAccount()
+                        const usernameInput = document.getElementById('loginUsername')
+                        if (usernameInput) {
+                            usernameInput.value = selectedAcc.username
+                            validateEmail(selectedAcc.username)
                         }
                     }
+
+                    // Cancelling must leave the login modal reachable, otherwise the user
+                    // is trapped there with no way back to Settings (and to Microsoft sign in).
+                    // Both destinations are absolute: this runs during startup, before the
+                    // initial view is resolved, so getCurrentView() may still be empty.
+                    window.loginViewOnSuccess = VIEWS.landing
+                    window.loginViewOnCancel = VIEWS.settings
+                    window.loginViewCancelHandler = null
+                    if (typeof window.loginCancelEnabled === 'function') {
+                        window.loginCancelEnabled(true)
+                    }
+
+                    if (isMicrosoft) {
+                        window.loginReauthHint = Lang.queryJS('uibinder.validateAccount.microsoftReauthHint')
+                    } else {
+                        window.loginReauthHint = null
+                    }
+
                     toggleOverlay(false)
                     switchView(getCurrentView(), VIEWS.login)
                 })
@@ -646,12 +642,15 @@ async function validateSelectedAccount() {
                             bindOverlayKeys(true, 'accountSelectContent', true)
                             fadeIn(document.getElementById('accountSelectContent'), 250)
                         })
-                    } else {
+                    } else if (accLen === 1) {
                         const accountsObj = ConfigManager.getAuthAccounts()
                         const accounts = Array.from(Object.keys(accountsObj), v => accountsObj[v])
                         // This function validates the account switch.
                         setSelectedAccount(accounts[0].uuid)
                         toggleOverlay(false)
+                    } else {
+                        toggleOverlay(false)
+                        switchView(getCurrentView(), VIEWS.settings)
                     }
                 })
                 toggleOverlay(true, accLen > 0)

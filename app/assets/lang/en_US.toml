@@ -338,6 +338,7 @@ failedMessage = "Не удалось обновить вход для <strong>{a
 failedMessageSelectAnotherAccount = "Не удалось обновить вход для <strong>{account}</strong>. Пожалуйста, войдите снова."
 loginButton = "Войти"
 selectAnotherAccountButton = "Выбрать другой аккаунт"
+microsoftReauthHint = "Аккаунт Microsoft требует повторного входа. Войдите в него снова в Настройках → Аккаунты или продолжите с офлайн-никнеймом."
 
 [js.uicore.autoUpdate]
 checkingForUpdateButton = "Проверка обновлений..."

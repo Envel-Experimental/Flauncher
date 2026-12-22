@@ -811,11 +811,25 @@ async function dlAsync(login = true) {
         const start = Date.now()
         try {
             // Invoke Main Process Launch
-            await window.HeliosAPI.launcher.launch({
+            const launchResult = await window.HeliosAPI.launcher.launch({
                 serverId: serv.rawServer.id,
                 authUser: authUser
             })
-            
+
+            if (launchResult && launchResult.success === false) {
+                clearWatchdog()
+                loggerLaunchSuite.warn(`Launch request ignored: ${launchResult.reason}`)
+                if (launchResult.reason === 'game-already-running' || launchResult.reason === 'launch-in-progress') {
+                    // Do not leave the watchdog armed here: it used to fire a
+                    // minute later and terminate the already-running game.
+                    setLaunchDetails('')
+                    toggleLaunchArea(false)
+                    return
+                }
+                showLaunchFailure(Lang.queryJS('landing.dlAsync.errorDuringLaunchTitle'), Lang.queryJS('landing.dlAsync.checkConsoleForDetails'))
+                return
+            }
+
             if (!hasExited) {
                 setLaunchDetails(Lang.queryJS('landing.dlAsync.doneEnjoyServer'))
             }

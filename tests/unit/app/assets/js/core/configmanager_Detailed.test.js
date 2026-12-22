@@ -107,6 +107,51 @@ describe('ConfigManager Detailed Tests', () => {
         })
     })
 
+    describe('RAM Normalization', () => {
+        test('normalizeRamValue removes floating-point noise from slider values', () => {
+            expect(ConfigManager.normalizeRamValue('4095.9999999999995M')).toBe('4G')
+            expect(ConfigManager.normalizeRamValue('7167.999999999999M')).toBe('7G')
+            expect(ConfigManager.normalizeRamValue('3583.9999999999995M')).toBe('3584M')
+            expect(ConfigManager.normalizeRamValue('3.5G')).toBe('3584M')
+            expect(ConfigManager.normalizeRamValue('3G')).toBe('3G')
+        })
+
+        test('normalizeRamValue leaves invalid values unchanged', () => {
+            expect(ConfigManager.normalizeRamValue('invalid')).toBe('invalid')
+            expect(ConfigManager.normalizeRamValue('0M')).toBe('0M')
+            expect(ConfigManager.normalizeRamValue(undefined)).toBe(undefined)
+        })
+
+        test('setMaxRAM and setMinRAM store JVM-safe values', async () => {
+            const fsSync = require('fs')
+            jest.spyOn(fsSync, 'existsSync').mockReturnValue(true)
+            util.safeReadJson.mockResolvedValue({})
+            await ConfigManager.load()
+
+            ConfigManager.setMaxRAM('server1', '4095.9999999999995M')
+            ConfigManager.setMinRAM('server1', '2047.9999999999998M')
+
+            expect(ConfigManager.getMaxRAM('server1')).toBe('4G')
+            expect(ConfigManager.getMinRAM('server1')).toBe('2G')
+        })
+
+        test('load repairs RAM values saved by old slider code', async () => {
+            const fsSync = require('fs')
+            jest.spyOn(fsSync, 'existsSync').mockReturnValue(true)
+            util.safeReadJson.mockResolvedValue({
+                javaConfig: {
+                    maxRAM: '4095.9999999999995M',
+                    minRAM: '1023.9999999999999M'
+                }
+            })
+
+            await ConfigManager.load()
+
+            expect(ConfigManager.getMaxRAM()).toBe('4G')
+            expect(ConfigManager.getMinRAM()).toBe('1G')
+        })
+    })
+
     describe('Config Loading (Main)', () => {
         test('load should migrate legacy config if it exists', async () => {
             const fsSync = require('fs')
