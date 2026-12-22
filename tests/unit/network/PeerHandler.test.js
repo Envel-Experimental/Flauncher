@@ -2,6 +2,7 @@
  * @jest-environment node
  */
 const PeerHandler = require('@network/PeerHandler')
+const limiter = require('@core/util/RateLimiter')
 const { MSG_HELLO, MSG_PING, MSG_PONG } = require('@network/constants')
 const EventEmitter = require('events')
 const b4a = require('b4a')
@@ -61,6 +62,71 @@ describe('PeerHandler', () => {
         handler = new PeerHandler(socket, engine, { peer: { host: '1.2.3.4' } })
         
         if (handler.metricsInterval) clearInterval(handler.metricsInterval)
+    })
+
+    afterEach(() => jest.restoreAllMocks())
+
+    test('LAN requests still use the shared disk queue', async () => {
+        engine.isLocalIP.mockReturnValue(true)
+        engine.queueRequest = jest.fn()
+        const hash = 'a'.repeat(40)
+        await handler.handleRequest(7, Buffer.from(hash))
+        expect(engine.queueRequest).toHaveBeenCalledWith(handler, 7, hash, null, null, 0)
+        expect(engine.usageTracker.getCredits).not.toHaveBeenCalled()
+    })
+
+    test('shares an in-flight hash and permits a retry after a read error', async () => {
+        const fs = require('fs')
+        const { PassThrough, Readable } = require('stream')
+        jest.spyOn(fs.promises, 'stat').mockResolvedValue({ mtimeMs: 1, size: 3 })
+        const input = new PassThrough()
+        const read = jest.spyOn(fs, 'createReadStream').mockReturnValueOnce(input).mockImplementation(() => Readable.from([Buffer.from('abc')]))
+        const calculate = () => handler._calculateFileHash('shared.jar', 'sha1')
+        const results = Promise.allSettled([calculate(), calculate()])
+        await flushProcessing()
+        expect(read).toHaveBeenCalledTimes(1)
+        input.destroy(new Error('read failed'))
+        expect((await results).map(r => r.status)).toEqual(['rejected', 'rejected'])
+        await expect(calculate()).resolves.toBe('a9993e364706816aba3e25717850c26c9cd0d89d')
+        expect(read).toHaveBeenCalledTimes(2)
+    })
+
+    test.each(['drain', 'disconnect'])('keeps the upload alive after file EOF until %s', async mode => {
+        const fs = require('fs')
+        const { Readable, Transform } = require('stream')
+        const input = Readable.from([Buffer.from('abc')])
+        let release
+        const output = new Transform({ transform(chunk, enc, cb) { release = () => cb(null, chunk) } })
+        jest.spyOn(limiter, 'throttle').mockReturnValue(output)
+        jest.spyOn(fs.promises, 'realpath').mockResolvedValue('/mock/common/test.jar')
+        jest.spyOn(fs.promises, 'stat').mockResolvedValue({ size: 3 })
+        jest.spyOn(fs, 'createReadStream').mockReturnValue(input)
+        handler._isPathSecure = handler._isRealPathSecure = () => true
+        handler.sendEnd = jest.fn()
+        handler.sendData = jest.fn().mockReturnValue(false)
+        engine.usageTracker.reserve = () => true
+        engine.usageTracker.refund = jest.fn()
+        engine.incrementUploadCountForIP = jest.fn()
+        engine.decrementUploadCountForIP = jest.fn()
+        const done = handler.executeRequest(1, null, 'test.jar', null)
+        await flushProcessing()
+        expect(input.readableEnded).toBe(true)
+        expect(handler.uploads.size).toBe(1)
+        expect(handler.sendEnd).not.toHaveBeenCalled()
+        if (mode === 'disconnect') socket.destroy()
+        else {
+            release()
+            await flushProcessing()
+            expect(handler.sendData).toHaveBeenCalledTimes(1)
+            expect(handler.sendEnd).not.toHaveBeenCalled()
+            expect(handler.uploads.size).toBe(1)
+            socket.emit('drain')
+        }
+        await done
+        expect(handler.sendEnd).toHaveBeenCalledTimes(mode === 'drain' ? 1 : 0)
+        expect(handler.sendData).toHaveBeenCalledTimes(mode === 'drain' ? 1 : 0)
+        expect(handler.uploads.size).toBe(0)
+        expect(engine.decrementUploadCountForIP).toHaveBeenCalledTimes(1)
     })
 
     test('should handle MSG_PING and respond with MSG_PONG', async () => {

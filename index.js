@@ -73,6 +73,17 @@ app.on('ready', async () => {
         console.log('[Main] UI Window created.')
 
         console.log('[Main] Starting network services...')
+        const monitor = require('./network/ResourceMonitor')
+        monitor.on('stall', delayMs => {
+            if (!P2PEngine.activeUploads) return
+            SentryService.captureMessage('Main event loop stalled during P2P upload', {
+                level: 'warning', extra: { delayMs, uploads: P2PEngine.activeUploads, queued: P2PEngine.queue.size }
+            })
+        })
+        monitor.start()
+        powerMonitor.on('suspend', () => monitor.stop())
+        powerMonitor.on('resume', () => monitor.start())
+        app.once('will-quit', () => monitor.stop())
         console.log('[Main] MirrorManager initializing with mirrors:', MOJANG_MIRRORS.map(m => m.name))
         MirrorManager.init(MOJANG_MIRRORS).then(() => {
             console.log('[Main] MirrorManager initialization complete.')

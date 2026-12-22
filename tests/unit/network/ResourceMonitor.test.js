@@ -39,6 +39,24 @@ describe('ResourceMonitor', () => {
 
     // ─── Lifecycle ────────────────────────────────────────────────────────────
 
+    it('reports stalls of two seconds or more, at most once per five minutes', () => {
+        const now = jest.spyOn(Date, 'now').mockReturnValue(1000)
+        const report = jest.fn()
+        ResourceMonitor.on('stall', report)
+        ResourceMonitor.start()
+        mockHistogram.max = 1999999999
+        ResourceMonitor._measureLoop()
+        expect(report).not.toHaveBeenCalled()
+        mockHistogram.max = 2000000000
+        ResourceMonitor._measureLoop()
+        ResourceMonitor._measureLoop()
+        expect(report).toHaveBeenCalledTimes(1)
+        expect(report).toHaveBeenCalledWith(2000)
+        now.mockReturnValue(301000)
+        ResourceMonitor._measureLoop()
+        expect(report).toHaveBeenCalledTimes(2)
+    })
+
     it('start() creates and enables the ELD histogram', () => {
         ResourceMonitor.start(500)
         expect(mockHistogram.enable).toHaveBeenCalledTimes(1)

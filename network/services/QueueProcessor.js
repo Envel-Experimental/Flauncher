@@ -95,7 +95,20 @@ class QueueProcessor {
                 continue
             }
 
-            req.peer.executeRequest(req.reqId, req.hash, req.relPath, req.fileId, req.startOffset)
+            this._run(req)
+        }
+    }
+
+    async _run(req) {
+        // Reserve before the first filesystem await, through the final socket write.
+        this._counters.activeUploads++
+        try {
+            await req.peer.executeRequest(req.reqId, req.hash, req.relPath, req.fileId, req.startOffset)
+        } catch (err) {
+            console.error('[QueueProcessor] Upload failed:', err)
+        } finally {
+            this._counters.activeUploads--
+            this.onUploadFinished()
         }
     }
 }

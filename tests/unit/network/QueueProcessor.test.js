@@ -10,7 +10,7 @@ describe('QueueProcessor', () => {
         jest.useFakeTimers()
 
         jest.doMock('@network/constants', () => ({
-            MAX_SERVER_QUEUE_SIZE: 10
+            MAX_SERVER_QUEUE_SIZE: 16
         }))
 
         QueueProcessor = require('../../../network/services/QueueProcessor')
@@ -38,9 +38,33 @@ describe('QueueProcessor', () => {
         expect(peer.executeRequest).toHaveBeenCalledWith(1, 'hash', null, null, 0)
     })
 
+    it('reserves the only free slot before async preparation and reuses it on completion', async () => {
+        const peer = makePeer()
+        const first = Promise.withResolvers()
+        peer.executeRequest.mockReturnValueOnce(first.promise).mockReturnValue(new Promise(() => {}))
+        counters.activeUploads = 5
+        for (let id = 0; id < 16; id++) qp.enqueue(peer, id, 'hash', null, null)
+        counters.activeUploads--
+        qp.onUploadFinished()
+        expect(peer.executeRequest).toHaveBeenCalledTimes(1)
+        expect(qp.size).toBe(15)
+        expect(counters.activeUploads).toBe(5)
+        first.resolve()
+        await first.promise
+        expect(peer.executeRequest).toHaveBeenCalledTimes(2)
+        expect(counters.activeUploads).toBe(5)
+    })
+
+    it('releases the slot when preparation fails', async () => {
+        const peer = makePeer()
+        peer.executeRequest.mockRejectedValue(new Error('read failed'))
+        qp.enqueue(peer, 1, 'hash', null, null)
+        await Promise.resolve()
+        expect(counters.activeUploads).toBe(0)
+    })
+
     it('should reject with sendError when queue is full', () => {
-        // Fill 10 slots
-        for (let i = 0; i < 10; i++) {
+        for (let i = 0; i < 16; i++) {
             counters.activeUploads = 10 // no drain
             const peer = makePeer()
             qp._queue.push({ peer, reqId: i, hash: 'h', relPath: null, fileId: null, startOffset: 0, timestamp: Date.now() })
