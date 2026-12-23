@@ -441,6 +441,8 @@ class LaunchArgumentBuilder {
         const executing = new Set()
         const tasks = []
         const globalExclusions = new Set()
+        const extractionDirs = []
+        const failedExtractions = []
 
         logger.info(`Extracting ${libArr.length} Mojang libraries...`)
 
@@ -449,10 +451,17 @@ class LaunchArgumentBuilder {
                 if (!isLibraryCompatible(lib.rules, lib.natives, lib.name)) return
 
                 let exclusions = []
-                if (lib.natives != null) {
-                    exclusions = await this._extractNative(lib, tempNativePath)
-                } else if (lib.name.includes('natives-')) {
-                    exclusions = await this._extractNativeNew(lib, tempNativePath, nativesRegex)
+                if (lib.natives != null || lib.name.includes('natives-')) {
+                    const legacy = lib.natives != null
+                    try {
+                        exclusions = legacy
+                            ? await this._extractNative(lib, tempNativePath, extractionDirs)
+                            : await this._extractNativeNew(lib, tempNativePath, nativesRegex, extractionDirs)
+                    } catch (e) {
+                        logger.error('Error extracting native, will retry:', lib.name, e)
+                        failedExtractions.push({ lib, legacy })
+                        return
+                    }
                 } else {
                     const dlInfo = lib.downloads
                     const artifact = dlInfo.artifact
@@ -477,21 +486,51 @@ class LaunchArgumentBuilder {
         }
 
         await Promise.all(tasks)
+
+        if (failedExtractions.length > 0) {
+            logger.warn(`Retrying ${failedExtractions.length} failed native extraction(s) sequentially.`)
+            for (const { lib, legacy } of failedExtractions) {
+                try {
+                    const exclusions = legacy
+                        ? await this._extractNative(lib, tempNativePath, extractionDirs)
+                        : await this._extractNativeNew(lib, tempNativePath, nativesRegex, extractionDirs)
+                    if (exclusions) {
+                        exclusions.forEach(e => globalExclusions.add(e))
+                    }
+                } catch (e) {
+                    logger.error('Native extraction retry failed:', lib.name, e)
+                }
+            }
+        }
+
         logger.info('Mojang libraries extraction complete.')
 
         // Post-Extraction Cleanup (Synchronized)
         // Remove META-INF and other exclusions *after* all files are extracted.
         for (const item of globalExclusions) {
-            const target = path.join(tempNativePath, item)
-            // Force remove, ignore errors if already gone
-            try {
-                await fs.rm(target, { recursive: true, force: true })
-            } catch (e) {
-                logger.warn('Failed to clean up native exclusion:', target, e)
+            const targets = [
+                path.join(tempNativePath, item),
+                ...extractionDirs.map(dir => path.join(dir, item))
+            ]
+            for (const target of targets) {
+                // Force remove, ignore errors if already gone
+                try {
+                    await fs.rm(target, { recursive: true, force: true })
+                } catch (e) {
+                    logger.warn('Failed to clean up native exclusion:', target, e)
+                }
             }
         }
 
         await this._flattenNatives(tempNativePath)
+
+        for (const dir of extractionDirs) {
+            try {
+                await fs.rm(dir, { recursive: true, force: true })
+            } catch (e) {
+                logger.warn('Failed to clean up isolated native extraction dir:', dir, e)
+            }
+        }
 
         return libs
     }
@@ -546,16 +585,16 @@ class LaunchArgumentBuilder {
         }
     }
 
-    async _extractNative(lib, tempNativePath) {
+    async _extractNative(lib, tempNativePath, extractionDirs) {
         const exclusionArr = lib.extract != null ? lib.extract.exclude : ['META-INF/']
         const artifact = lib.downloads.classifiers[lib.natives[getMojangOS()].replace('${arch}', process.arch.replace('x', ''))]
         const sanitizedArtifactPath = artifact.path.replace(/\.\.+/g, '.')
         const to = path.join(this.libPath, sanitizedArtifactPath)
-        await this._unzip(to, tempNativePath)
+        await this._extractToIsolatedDir(to, tempNativePath, extractionDirs)
         return exclusionArr
     }
 
-    async _extractNativeNew(lib, tempNativePath, nativesRegex) {
+    async _extractNativeNew(lib, tempNativePath, nativesRegex, extractionDirs) {
         const regexTest = nativesRegex.exec(lib.name)
         let arch = regexTest[2] ?? 'x64'
         if (arch !== process.arch) {
@@ -570,8 +609,32 @@ class LaunchArgumentBuilder {
         const sanitizedArtifactPath = artifact.path.replace(/\.\.+/g, '.')
         const to = path.join(this.libPath, sanitizedArtifactPath)
 
-        await this._unzip(to, tempNativePath)
+        await this._extractToIsolatedDir(to, tempNativePath, extractionDirs)
         return exclusionArr
+    }
+
+    // Native jars must not be extracted into the same directory concurrently:
+    // shared entries such as META-INF collide and make the extraction fail silently.
+    async _extractToIsolatedDir(zipPath, tempNativePath, extractionDirs) {
+        const extractDir = path.join(
+            tempNativePath,
+            `.native_extract_${process.pid}_${Date.now()}_${Math.random().toString(36).slice(2, 10)}`
+        )
+        try {
+            await fs.mkdir(extractDir, { recursive: true })
+            await this._unzip(zipPath, extractDir)
+            if (Array.isArray(extractionDirs)) {
+                extractionDirs.push(extractDir)
+            }
+            return extractDir
+        } catch (e) {
+            try {
+                await fs.rm(extractDir, { recursive: true, force: true })
+            } catch (cleanupErr) {
+                logger.warn('Failed to clean up native extraction dir:', extractDir, cleanupErr)
+            }
+            throw e
+        }
     }
 
     async _unzip(zipPath, dest) {
@@ -579,6 +642,7 @@ class LaunchArgumentBuilder {
             await extractZip(zipPath, dest)
         } catch (e) {
             logger.error('Error extracting native:', e)
+            throw e
         }
     }
 
