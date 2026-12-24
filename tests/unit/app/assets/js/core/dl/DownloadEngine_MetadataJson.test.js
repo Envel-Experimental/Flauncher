@@ -97,6 +97,39 @@ describe('DownloadEngine metadata JSON healing', () => {
         }
     })
 
+    test('forced metadata JSON rejects empty response and falls back to a valid mirror', async () => {
+        const destPath = path.join(tmpDir, 'version_manifest_v2.json')
+        const validContent = JSON.stringify({ latest: { release: '1.20.1' }, versions: [] })
+        const originalFetch = global.fetch
+        const reportFailureSpy = jest.spyOn(MirrorManager, 'reportFailure')
+        global.fetch = jest.fn()
+            .mockResolvedValueOnce(mockResponse(''))
+            .mockResolvedValueOnce(mockResponse(validContent))
+
+        try {
+            const asset = {
+                id: 'version_manifest_v2.json',
+                url: 'https://primary.example/version_manifest_v2.json',
+                fallbackUrls: ['https://fallback.example/version_manifest_v2.json'],
+                path: destPath,
+                algo: null,
+                hash: null,
+                size: 0,
+                expectJson: true,
+                force: true,
+                maxAttempts: 2
+            }
+
+            await downloadFile(asset, null, true)
+
+            expect(global.fetch).toHaveBeenCalledTimes(2)
+            expect(JSON.parse(fs.readFileSync(destPath, 'utf8'))).toEqual(JSON.parse(validContent))
+        } finally {
+            global.fetch = originalFetch
+            reportFailureSpy.mockRestore()
+        }
+    })
+
     test('reuses valid cached metadata JSON without network request', async () => {
         const destPath = path.join(tmpDir, 'cached-index.json')
         const validContent = JSON.stringify({ objects: {} })
