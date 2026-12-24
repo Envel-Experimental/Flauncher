@@ -184,12 +184,17 @@ class MojangIndexProcessor extends IndexProcessor {
             hash: hash ? hash.value : null,
             fallbackUrls: candidates,
             size: size,
-            verifySignature: true
+            verifySignature: true,
+            expectJson: true
         };
 
         await downloadFile(asset);
         const content = await fs.readFile(filePath, 'utf8');
-        return JSON.parse(content);
+        try {
+            return JSON.parse(content);
+        } catch (e) {
+            throw new AssetGuardError(`Invalid JSON in downloaded metadata ${path.basename(filePath)}`, e);
+        }
     }
 
     async loadVersionManifest() {
@@ -213,6 +218,7 @@ class MojangIndexProcessor extends IndexProcessor {
             hash: null,
             fallbackUrls: candidates,
             verifySignature: true,
+            expectJson: true,
             force: true,
             maxAttempts: 3
         };

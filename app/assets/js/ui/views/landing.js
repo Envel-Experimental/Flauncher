@@ -19,8 +19,7 @@ var {
 } = require('@core/java/JavaUtils')
 
 
-// Internal Requirements
-require('@core/util/SentryWrapper.js')
+
 
 /* Launch Progress Wrapper Functions */
 
@@ -647,6 +646,23 @@ async function dlAsync(login = true) {
         ipcRenderer.removeListener('dl:progress', progressListener)
         loggerLaunchSuite.warn('Error during file download via Main Process.', err)
 
+        if (typeof Analytics !== 'undefined') {
+            Analytics.capture('Download Failed', {
+                serverId: ConfigManager.getSelectedServer(),
+                mc_version: serv?.rawServer?.minecraftVersion,
+                error: err.message || err.toString()
+            })
+            Analytics.captureException(err)
+        }
+        try {
+            const invoke = window.HeliosAPI && window.HeliosAPI.ipc && window.HeliosAPI.ipc.invoke
+            if (typeof invoke === 'function') {
+                await invoke.call(window.HeliosAPI.ipc, 'sentry:capture', err.message || err.toString())
+            }
+        } catch (e) {
+            loggerLaunchSuite.warn('Failed to report download error to Sentry.', e)
+        }
+
         const isDiskFull = err.message && (err.message.includes('ENOSPC') || err.message.includes('no space left'))
         let errorText = err.message || ''
         errorText = errorText.replace(/^Error invoking remote method 'dl:start':\s*(Error:\s*)?/, '')
@@ -654,6 +670,8 @@ async function dlAsync(login = true) {
             errorText = 'На диске недостаточно места для загрузки файлов игры. Пожалуйста, освободите пространство.'
         } else if (errorText.includes('Validation failed')) {
             errorText = 'Не удалось проверить целостность загруженных файлов (возможно, сбой сети или файл сканируется защитой системы). Попробуйте нажать «Повторить».'
+        } else if (errorText.includes('Unexpected end of JSON') || errorText.includes('Unexpected token')) {
+            errorText = 'Не удалось загрузить данные игры: ответ сети оказался пустым или повреждённым. Попробуйте нажать «Повторить»; если ошибка повторяется, проверьте подключение или отключите VPN/прокси.'
         }
 
         // Provide an option to skip download failures and try to launch anyway

@@ -283,6 +283,19 @@ async function downloadQueue(assets, onProgress) {
  * @param {boolean} [instantDefer=false] Whether to fail fast (defer) if no peers are found and P2P is preferred.
  * @returns {Promise<void>}
  */
+async function validateJsonFile(filePath) {
+    try {
+        let content = await fs.readFile(filePath, 'utf8');
+        if (!content) return false;
+        if (content.charCodeAt(0) === 0xFEFF) content = content.slice(1);
+        if (content.trim().length === 0) return false;
+        JSON.parse(content);
+        return true;
+    } catch (e) {
+        return false;
+    }
+}
+
 async function downloadFile(asset, onProgress, forceHTTP = false, instantDefer = false) {
     if (!asset || !asset.path) {
         throw new Error('Asset or asset path is null or undefined.');
@@ -295,17 +308,19 @@ async function downloadFile(asset, onProgress, forceHTTP = false, instantDefer =
     try {
         await fs.access(decodedPath);
 
-        // Mutable File Handling: Skip validation for configs and ANYTHING in instances
+        // Mutable File Handling: Skip validation for configs and ANYTHING in instances.
+        // Metadata JSON marked with expectJson must never be skipped while corrupt.
         const isInstanceFile = decodedPath.replace(/\\/g, '/').includes('/instances/');
         const isConfig = CONFIG_EXTENSIONS.includes(path.extname(decodedPath));
+        const isMetadataJson = asset.expectJson === true;
 
-        if (!asset.force && (isConfig || isInstanceFile)) {
+        if (!asset.force && !isMetadataJson && (isConfig || isInstanceFile)) {
             log.debug(`Skipping validation/download of mutable file: ${decodedPath}`);
             if (onProgress) onProgress(asset.size);
             return { source: 'local', bytes: asset.size };
         }
 
-        if (!asset.force && await validateLocalFile(decodedPath, algo, hash, asset.size)) {
+        if (!asset.force && await validateLocalFile(decodedPath, algo, hash, asset.size) && (!isMetadataJson || await validateJsonFile(decodedPath))) {
             // log.debug(`File already exists and is valid: ${decodedPath}`);
             if (onProgress) onProgress(asset.size); // Account for skipping
             return { source: 'local', bytes: asset.size };
@@ -531,7 +546,9 @@ async function downloadFile(asset, onProgress, forceHTTP = false, instantDefer =
 
             // Validate Atomic Write (RCE Guard)
             const isP2P = !!response.p2pStream;
-            if (await validateLocalFile(tempPath, algo, currentHash, asset.size, isP2P)) {
+            const isValidContent = await validateLocalFile(tempPath, algo, currentHash, asset.size, isP2P)
+                && (!asset.expectJson || await validateJsonFile(tempPath));
+            if (isValidContent) {
 
                 // Signature Verification for Mirrored Manifests
                 if (asset.verifySignature && MirrorManager.isMirrorUrl(currentUrl)) {
@@ -592,7 +609,7 @@ async function downloadFile(asset, onProgress, forceHTTP = false, instantDefer =
             const isInstanceFile = decodedPath.replace(/\\/g, '/').includes('/instances/');
             const isConfig = CONFIG_EXTENSIONS.includes(path.extname(decodedPath));
 
-            if (asset.force && (isConfig || isInstanceFile)) {
+            if (asset.force && (isConfig || isInstanceFile) && (!asset.expectJson || await validateJsonFile(tempPath))) {
                 if (total > 0 && loaded !== total) {
                     log.warn(`[DownloadEngine] Size mismatch for forced mutable file ${asset.id} (${loaded} vs ${total}), but accepting anyway.`);
                 }
