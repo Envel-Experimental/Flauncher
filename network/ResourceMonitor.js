@@ -55,6 +55,11 @@ class ResourceMonitor extends EventEmitter {
         this.interval = null
         this.nextStallReport = 0
         this.isMonitoring = false
+
+        /** @type {(() => number) | null} */
+        this._activityProvider = null
+        /** @type {number | null} */
+        this._lastActivity = null
     }
 
     // ─── Lifecycle ────────────────────────────────────────────────────────────
@@ -69,12 +74,16 @@ class ResourceMonitor extends EventEmitter {
             this._eldHistogram.enable()
         }
 
+        // Start each monitoring session (including resume after sleep) from a
+        // fresh activity snapshot so suspended time is never counted as progress.
+        this._snapshotActivity()
         this.interval = setInterval(() => this._measureLoop(), intervalMs)
         if (this.interval.unref) this.interval.unref()
     }
 
     stop() {
         this.isMonitoring = false
+        this._lastActivity = null
         if (this.interval) {
             clearInterval(this.interval)
             this.interval = null
@@ -90,6 +99,18 @@ class ResourceMonitor extends EventEmitter {
     /** @returns {number} Raw system CPU usage 0–100 (supplemental) */
     getCPUUsage() {
         return this.cpuUsage
+    }
+
+    /**
+     * Register a monotonic activity counter (for example, bytes uploaded).
+     * Stall reports are only emitted while this counter advances during the
+     * measurement interval; otherwise an active but idle/paused upload gets
+     * blamed for unrelated main-process stalls (including sleep/resume).
+     * @param {(() => number) | null} provider
+     */
+    setActivityProvider(provider) {
+        this._activityProvider = typeof provider === 'function' ? provider : null
+        this._snapshotActivity()
     }
 
     /**
@@ -125,14 +146,49 @@ class ResourceMonitor extends EventEmitter {
 
     // ─── Private ──────────────────────────────────────────────────────────────
 
+    _snapshotActivity() {
+        if (!this._activityProvider) {
+            this._lastActivity = null
+            return
+        }
+        try {
+            const value = this._activityProvider()
+            this._lastActivity = Number.isFinite(value) ? value : null
+        } catch (_) {
+            this._lastActivity = null
+        }
+    }
+
     _measureLoop() {
         // Reset ELD histogram so each interval gives a fresh delta
         if (this._eldHistogram) {
             const peakMs = this._eldHistogram.max / 1e6
             this._eldHistogram.reset()
-            if (peakMs >= 2000 && Date.now() >= this.nextStallReport) {
+
+            let activityBytes
+            if (this._activityProvider) {
+                try {
+                    const current = this._activityProvider()
+                    if (Number.isFinite(current) && Number.isFinite(this._lastActivity)) {
+                        activityBytes = Math.max(0, current - /** @type {number} */(this._lastActivity))
+                    }
+                    this._lastActivity = Number.isFinite(current) ? current : null
+                } catch (_) {
+                    this._lastActivity = null
+                }
+            }
+
+            // Fail open when no activity provider is configured or the counter is
+            // unavailable; only suppress a stall proven to have zero progress.
+            const hasActivity = activityBytes === undefined || activityBytes > 0
+            if (peakMs >= 2000 && Date.now() >= this.nextStallReport && hasActivity) {
                 this.nextStallReport = Date.now() + 300000
-                this.emit('stall', Math.round(peakMs))
+                const delayMs = Math.round(peakMs)
+                if (this._activityProvider) {
+                    this.emit('stall', delayMs, { activityBytes })
+                } else {
+                    this.emit('stall', delayMs)
+                }
             }
         }
 

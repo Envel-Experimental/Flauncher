@@ -57,6 +57,37 @@ describe('ResourceMonitor', () => {
         expect(report).toHaveBeenCalledTimes(2)
     })
 
+    it('suppresses stalls without upload progress and includes transferred bytes otherwise', () => {
+        let uploadedBytes = 1000
+        ResourceMonitor.setActivityProvider(() => uploadedBytes)
+        jest.spyOn(Date, 'now').mockReturnValue(1000)
+        const report = jest.fn()
+        ResourceMonitor.on('stall', report)
+        ResourceMonitor.start()
+        mockHistogram.max = 3000000000
+        ResourceMonitor._measureLoop()
+        expect(report).not.toHaveBeenCalled()
+        uploadedBytes = 5000
+        ResourceMonitor._measureLoop()
+        expect(report).toHaveBeenCalledTimes(1)
+        expect(report).toHaveBeenCalledWith(3000, { activityBytes: 4000 })
+    })
+
+    it('does not count activity accumulated while the monitor was stopped (sleep/resume)', () => {
+        let uploadedBytes = 1000
+        ResourceMonitor.setActivityProvider(() => uploadedBytes)
+        jest.spyOn(Date, 'now').mockReturnValue(1000)
+        const report = jest.fn()
+        ResourceMonitor.on('stall', report)
+        ResourceMonitor.start()
+        ResourceMonitor.stop()
+        uploadedBytes = 9000
+        ResourceMonitor.start()
+        mockHistogram.max = 3000000000
+        ResourceMonitor._measureLoop()
+        expect(report).not.toHaveBeenCalled()
+    })
+
     it('start() creates and enables the ELD histogram', () => {
         ResourceMonitor.start(500)
         expect(mockHistogram.enable).toHaveBeenCalledTimes(1)

@@ -74,10 +74,13 @@ app.on('ready', async () => {
 
         console.log('[Main] Starting network services...')
         const monitor = require('./network/ResourceMonitor')
-        monitor.on('stall', delayMs => {
+        monitor.setActivityProvider(() => P2PEngine.totalUploaded)
+        monitor.on('stall', (delayMs, details) => {
             if (!P2PEngine.activeUploads) return
+            const extra = { delayMs, uploads: P2PEngine.activeUploads, queued: P2PEngine.queue.size }
+            if (details && Number.isFinite(details.activityBytes)) extra.uploadedBytes = details.activityBytes
             SentryService.captureMessage('Main event loop stalled during P2P upload', {
-                level: 'warning', extra: { delayMs, uploads: P2PEngine.activeUploads, queued: P2PEngine.queue.size }
+                level: 'warning', extra
             })
         })
         monitor.start()
